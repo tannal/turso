@@ -566,6 +566,25 @@ type SequenceCurrvals = HashMap<(usize, String), i64>;
 /// The virtual tables in the transaction of a connection, by id.
 type VtabTxns = HashMap<u64, Arc<VirtualTable>>;
 
+/// Counts the changes that a connection makes to its schemas in memory.
+#[derive(Default)]
+struct SchemaChangeCounters {
+    /// Changes to the schema of the main database.
+    main: AtomicU64,
+    /// Changes to the schemas of temp and of the attached databases.
+    others: AtomicU64,
+    /// For temp and each attached database, the value of `others` after the
+    /// last change of its schema.
+    last_changes: crate::sync::Mutex<HashMap<usize, u64>>,
+}
+
+/// The values of [`SchemaChangeCounters`] at one time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SchemaChanges {
+    main: u64,
+    others: u64,
+}
+
 /// Database connection handle.
 ///
 /// If you add a setting that affects SQL compilation or execution, make it a
@@ -824,6 +843,9 @@ pub struct Connection {
     /// A boolean setting is a `CompiledFlag`, whose only setter increments the
     /// counter. The setter of a setting of another type must increment it.
     pub(crate) prepare_context_generation: AtomicU64,
+    /// How many times this connection changed its schemas in memory. See
+    /// [`Self::schema_changes`].
+    schema_changes: SchemaChangeCounters,
     /// Per-connection last-returned value for each sequence (for currval()),
     /// by the database and normalized name of the sequence. None until the
     /// first value, because most connections use no sequence.
@@ -1027,6 +1049,7 @@ impl Connection {
             schema_reparse_in_progress: AtomicBool::new(false),
             checking_views: AtomicBool::new(false),
             prepare_context_generation: AtomicU64::new(0),
+            schema_changes: SchemaChangeCounters::default(),
             session_role: role,
             current_role: RwLock::new(role),
             sequence_currvals: RwLock::new(None),
@@ -1306,6 +1329,21 @@ impl Connection {
             }
         }
         self.temp.schema_did_change.store(false, Ordering::Release);
+        self.bump_prepare_context_generation();
+    }
+
+    /// Gives the connection the committed schema of the main database again,
+    /// after a rollback of a transaction that changed the schema.
+    pub(crate) fn install_committed_schema(&self) {
+        *self.schema.write() = self.db.clone_schema();
+        // SQLite loads the schema again after such a rollback, which
+        // connects each virtual table again.
+        self.schema
+            .read()
+            .disconnect_virtual_tables(self.vtab_owner_id);
+        // Programs prepared against the rolled-back schema may use btrees
+        // that no longer exist, and later DDL can bring the schema version
+        // back to the number they were prepared with.
         self.bump_prepare_context_generation();
     }
 
@@ -3500,7 +3538,19 @@ impl Connection {
     pub fn with_schema_mut<T>(&self, f: impl FnOnce(&mut Schema) -> T) -> Result<T> {
         let mut schema_ref = self.schema.write();
         let schema = Schema::try_make_mut(&mut schema_ref)?;
+        self.schema_changes.main.fetch_add(1, Ordering::Relaxed);
         Ok(f(schema))
+    }
+
+    /// How many times this connection changed its schemas in memory so far.
+    /// The instructions that change a schema, such as SetCookie, ParseSchema
+    /// and DropTable, change it through [`Self::with_schema_mut`] or
+    /// [`Self::with_database_schema_mut`], which count each change.
+    pub(crate) fn schema_changes(&self) -> SchemaChanges {
+        SchemaChanges {
+            main: self.schema_changes.main.load(Ordering::Relaxed),
+            others: self.schema_changes.others.load(Ordering::Relaxed),
+        }
     }
 
     /// Mutate the schema for a specific database (main or attached).
@@ -3521,6 +3571,7 @@ impl Connection {
                     .expect("temp database should be initialized before schema mutation");
                 let mut schema_guard = temp_db.db.schema.lock();
                 let schema = Schema::try_make_mut(&mut schema_guard)?;
+                self.count_other_schema_change(database_id);
                 let result = f(schema);
                 self.bump_prepare_context_generation();
                 Ok(result)
@@ -3541,11 +3592,22 @@ impl Connection {
                     schema
                 });
                 let schema = Schema::try_make_mut(schema_arc)?;
+                self.count_other_schema_change(database_id);
                 let result = f(schema);
                 self.bump_prepare_context_generation();
                 Ok(result)
             }
         }
+    }
+
+    /// Counts a change of the schema of temp or of the attached database
+    /// `database_id`. See [`Self::schema_changes`].
+    fn count_other_schema_change(&self, database_id: usize) {
+        let change = self.schema_changes.others.fetch_add(1, Ordering::Relaxed) + 1;
+        self.schema_changes
+            .last_changes
+            .lock()
+            .insert(database_id, change);
     }
 
     pub(crate) fn is_db_initialized(&self) -> bool {
@@ -5469,6 +5531,18 @@ impl Connection {
             temp_schema_snapshot,
             staged_schema_snapshot,
         )
+    }
+
+    /// Forgets the cached schema cookie of `main_pager` and of the temp and
+    /// attached pagers, after a rollback of their pages. The next read of
+    /// each header caches the cookie again.
+    pub(crate) fn forget_cached_schema_cookies(&self, main_pager: &Pager) {
+        self.with_all_attached_pagers_with_index(|pagers| {
+            for (_db_id, attached_pager) in pagers {
+                attached_pager.set_schema_cookie(None);
+            }
+        });
+        main_pager.set_schema_cookie(None);
     }
 
     pub(crate) fn release_named_savepoint_frame(&self, name: &str) -> SavepointResult {
