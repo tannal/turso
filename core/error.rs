@@ -393,6 +393,10 @@ pub enum LimboError {
     TxTerminated,
     #[error("Write-write conflict")]
     WriteWriteConflict,
+    /// A foreign key check read a key range that another transaction changed after the
+    /// snapshot. The text is the PostgreSQL text of a read-write conflict.
+    #[error("could not serialize access due to read/write dependencies among transactions")]
+    ReadWriteConflict,
     #[error("Commit dependency aborted")]
     CommitDependencyAborted,
     #[error("No such transaction ID: {0}")]
@@ -872,6 +876,7 @@ impl LimboError {
             | Self::Page1NotAlloc
             | Self::TxTerminated
             | Self::WriteWriteConflict
+            | Self::ReadWriteConflict
             | Self::CommitDependencyAborted
             | Self::NoSuchTransactionID(..)
             | Self::NullValue
