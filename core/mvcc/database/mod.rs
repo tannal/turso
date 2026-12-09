@@ -76,6 +76,7 @@ pub use checkpoint::{sqlite_schema_btree_identity, CheckpointState, CheckpointSt
 mod group_commit;
 pub(crate) use group_commit::{CommitCoordinator, GroupBatch, GroupWork};
 pub(crate) mod read_set;
+pub use read_set::RangeCheck;
 use read_set::{ReadTracking, TxReadSet};
 
 #[cfg(feature = "conn_raw_api")]
@@ -9194,6 +9195,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         crate::thread::yield_now();
     }
 
+    /// The number of key ranges with `check` that the closed cursors of transaction
+    /// `tx_id` recorded for its COMMIT check. A table that the transaction read whole
+    /// counts as one.
+    #[cfg(any(test, debug_assertions))]
+    pub fn tx_read_range_count(&self, tx_id: TxID, check: RangeCheck) -> Result<usize> {
+        Ok(self
+            .tx_shared_state(tx_id)?
+            .read_set
+            .lock()
+            .range_count(check))
+    }
     /// The write counter and the abort flag of transaction `tx_id`. See [`TxSharedState`].
     pub(super) fn tx_shared_state(&self, tx_id: TxID) -> Result<Arc<TxSharedState>> {
         self.txs

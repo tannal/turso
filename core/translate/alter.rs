@@ -21,6 +21,7 @@ use super::{
     schema::{self, validate_default_expr},
 };
 use crate::{
+    mvcc::database::read_set::FkRead,
     schema::alter_table::{
         rename_identifiers, rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs,
         rewrite_view_sql_for_column_rename,
@@ -2011,6 +2012,8 @@ fn translate_add_constraint(
                 database_id,
                 &child,
                 &items,
+                // The check scans the child rows and compares their foreign key values.
+                Some(FkRead::Scan),
                 |program, item, columns, _| {
                     let regs = item
                         .child_pos

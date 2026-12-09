@@ -1260,10 +1260,13 @@ fn current_rowid(cursor: &mut impl CursorTrait) -> Option<i64> {
     rowid
 }
 
-/// Only a BEGIN CONCURRENT transaction records reads.
+/// Only a BEGIN CONCURRENT transaction records reads, and only those of foreign key
+/// cursors. A foreign key probe checks the existence of keys, and a foreign key scan
+/// checks versions.
 #[test]
 fn test_read_tracking_at_begin() {
     use crate::TransactionMode;
+    use read_set::{FkRead, RangeCheck};
     let cases = [
         (TransactionMode::Concurrent, ReadTracking::FkOnly),
         (TransactionMode::Read, ReadTracking::Off),
@@ -1273,6 +1276,20 @@ fn test_read_tracking_at_begin() {
     for (mode, expected) in cases {
         assert_eq!(ReadTracking::at_begin(mode), expected, "{mode:?}");
     }
+    let checks = [ReadTracking::Off, ReadTracking::FkOnly].map(|tracking| {
+        [None, Some(FkRead::Probe), Some(FkRead::Scan)].map(|fk_read| tracking.range_check(fk_read))
+    });
+    assert_eq!(
+        checks,
+        [
+            [None, None, None],
+            [
+                None,
+                Some(RangeCheck::Existence),
+                Some(RangeCheck::Versions)
+            ],
+        ]
+    );
 }
 
 /// A forward seek records one range from the seek key to the row where the cursor stops,

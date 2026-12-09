@@ -1,5 +1,6 @@
 use crate::ast::{self, Expr, QualifiedName, RefAct, ResultColumn, With};
 use crate::error::SQLITE_ERROR;
+use crate::mvcc::database::read_set::FkRead;
 use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeTable, ResolvedFkRef, Table};
 use crate::security::policy::Command;
@@ -290,7 +291,10 @@ pub(super) fn emit_delete_of_dropped_table(
         // statement counted violations for the keys of this table, and only
         // its rows from a time with foreign keys off stand in the way.
         if is_referenced {
-            let cursor_id = open_read_table(program, &btree, namespace.database_id);
+            // The rows of the table decide if the statement fails, so the scan is a
+            // foreign key read.
+            let cursor_id =
+                open_read_table(program, &btree, namespace.database_id, Some(FkRead::Scan))?;
             let is_empty = program.allocate_label();
             program.emit_insn(Insn::Rewind {
                 cursor_id,
