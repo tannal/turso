@@ -244,6 +244,15 @@ pub(in crate::mvcc) struct TxReadSet {
     tables: HashMap<(MVTableId, RangeCheck), TableRanges>,
 }
 
+/// The keys of one table or index that COMMIT checks.
+#[derive(Debug)]
+pub(super) enum CheckedRanges<'a> {
+    /// Each key: the transaction read the whole table, or a cursor of it is still open.
+    WholeTable,
+    /// The keys in these ranges.
+    Ranges(&'a [KeyRange]),
+}
+
 /// The ranges of one table or index and check.
 #[derive(Debug, Default)]
 struct TableRanges {
@@ -278,6 +287,22 @@ impl TxReadSet {
         table.add(cursor.ranges.into_iter());
     }
 
+    /// Each table or index and check that the transaction read, with the ranges that
+    /// COMMIT checks.
+    pub(super) fn checked_ranges(
+        &self,
+    ) -> impl Iterator<Item = (MVTableId, RangeCheck, CheckedRanges<'_>)> + '_ {
+        self.tables.iter().map(|(&(table_id, check), table)| {
+            // The ranges of a cursor that is still open are not here yet. A read statement
+            // can still be open at COMMIT.
+            let ranges = if table.whole_table || table.open_cursors > 0 {
+                CheckedRanges::WholeTable
+            } else {
+                CheckedRanges::Ranges(&table.ranges)
+            };
+            (table_id, check, ranges)
+        })
+    }
     /// Records that the transaction read all of `table_id`.
     pub(crate) fn read_whole_table(&mut self, table_id: MVTableId, check: RangeCheck) {
         self.tables
