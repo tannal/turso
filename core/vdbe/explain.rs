@@ -540,19 +540,6 @@ fn insn_to_row(
                     format!("{} {}", cursor_type, get_table_or_index_name(*cursor_id),)
                 },
             ),
-            Insn::VCreate {
-                table_name,
-                module_name,
-                args_reg,
-            } => (
-                "VCreate",
-                *table_name as i64,
-                *module_name as i64,
-                args_reg.unwrap_or(0) as i64,
-                Value::build_text(""),
-                0,
-                format!("table={table_name}, module={module_name}"),
-            ),
             Insn::VFilter {
                 cursor_id,
                 pc_if_empty,
@@ -2460,44 +2447,21 @@ fn insn_to_row(
                 0,
                 format!("rename_table({}, {})", data.from, data.to),
             ),
-            Insn::DropColumn { data } => (
-                "DropColumn",
-                0,
-                0,
-                0,
-                Value::build_text(""),
-                0,
-                format!("drop_column({}, {})", data.table, data.column_index),
-            ),
-            Insn::AddColumn { data } => (
-                "AddColumn",
-                0,
+            Insn::CheckViews { data } => (
+                "CheckViews",
+                data.db as i64,
                 0,
                 0,
                 Value::build_text(""),
                 0,
-                format!("add_column({}, {:?})", data.table, data.column),
-            ),
-            Insn::AddConstraint { data } => (
-                "AddConstraint",
-                0,
-                0,
-                0,
-                Value::build_text(""),
-                0,
-                format!("add_constraint({})", data.table),
-            ),
-            Insn::AlterColumn { data } => (
-                "AlterColumn",
-                0,
-                0,
-                0,
-                Value::build_text(""),
-                0,
-                format!(
-                    "alter_column({}, {}, {:?}, {:?})",
-                    data.table, data.column_index, data.definition, data.rename
-                ),
+                match &data.change {
+                    crate::vdbe::insn::ColumnChange::Drop { table, column } => {
+                        format!("check_views(drop column {column} of {table})")
+                    }
+                    crate::vdbe::insn::ColumnChange::Rename { column } => {
+                        format!("check_views(rename column {column})")
+                    }
+                },
             ),
             Insn::MaxPgcnt { db, dest, new_max } => (
                 "MaxPgcnt",
