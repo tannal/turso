@@ -1034,7 +1034,7 @@ impl ParseState<'_> {
                 )
                 .into());
             }
-            CallKind::Window
+            CallKind::Window { aggregate: winagg }
         };
 
         self.require_implementation(detail.funcid)?;

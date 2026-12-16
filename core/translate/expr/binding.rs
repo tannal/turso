@@ -1752,7 +1752,7 @@ fn bind_typed_call(
     }
     if let Some(kind) = scope.self_reference {
         let window = match chosen.kind {
-            crate::dialect::CallKind::Window => Some(true),
+            crate::dialect::CallKind::Window { .. } => Some(true),
             crate::dialect::CallKind::Aggregate => Some(false),
             crate::dialect::CallKind::Scalar | crate::dialect::CallKind::SetReturning => None,
         };
@@ -1799,7 +1799,7 @@ fn bind_typed_call(
         }
         // FIXME(pg-typer-hooks): a window call needs a typed node with a bound and typed window,
         // and windows must take a dialect function. Core links window calls by name.
-        crate::dialect::CallKind::Window => Err(crate::dialect::typer::typer_gap_error(
+        crate::dialect::CallKind::Window { .. } => Err(crate::dialect::typer::typer_gap_error(
             "a window function call",
         )),
         crate::dialect::CallKind::SetReturning => {

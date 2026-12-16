@@ -160,6 +160,41 @@ pub enum SqlValueFunction {
 // The types that core and the dialect's typer pass to each other.
 // The hook traits are in `core/dialect/typer.rs`.
 
+/// A window definition as the query writes it: an entry of the WINDOW clause or the OVER
+/// clause of a call. The typer checks it in `StatementTyper::window_definition`.
+/// Example: PostgreSQL rejects `WINDOW w2 AS (w1 ORDER BY a)` when w1 has an ORDER BY.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowDefinition<'a> {
+    /// The name of a WINDOW clause entry, and true when an earlier entry has the same name.
+    /// The OVER clause of a call has no name.
+    pub name: Option<(&'a str, bool)>,
+    /// The named window that the definition copies: `w` in `OVER w`, `OVER (w ...)` and
+    /// `WINDOW v AS (w ...)`.
+    pub base: Option<WindowBase<'a>>,
+    /// True for `OVER w` without parentheses. The call then uses w with its frame.
+    pub is_name: bool,
+    pub partition_by: bool,
+    pub order_by: bool,
+    pub frame: bool,
+}
+
+/// The named window that a window definition copies.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowBase<'a> {
+    pub name: &'a str,
+    /// None when the query defines no window of that name before the definition.
+    pub parts: Option<WindowBaseParts>,
+}
+
+/// The parts of a named window that limit what a copy of it can write.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowBaseParts {
+    /// True when the window has an ORDER BY, its own or a copied one.
+    pub order_by: bool,
+    /// True when the window writes a frame.
+    pub frame: bool,
+}
+
 /// The result of `StatementTyper::resolve_call`: the function that a call means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallResolution {
@@ -182,10 +217,11 @@ pub enum CallTarget {
 pub enum CallKind {
     /// One value per call, such as `lower(x)`.
     Scalar,
-    /// One value per group, such as `sum(x)`.
+    /// One value per group, such as `sum(x)`. A call with OVER never has this kind.
     Aggregate,
-    /// One value per row of a window, such as `row_number() OVER ()`.
-    Window,
+    /// One value per row of a window, such as `row_number() OVER ()`. Each call with OVER
+    /// has this kind. `aggregate` is true for an aggregate function, as in `sum(x) OVER ()`.
+    Window { aggregate: bool },
     /// A set of rows, such as `generate_series(1, 3)`.
     SetReturning,
 }
@@ -618,6 +654,24 @@ pub enum Typed {
         collation: CollationId,
         input_collation: CollationId,
     },
+    /// A call with an OVER clause (WindowFunc). Example: `rank() OVER w` or `sum(x) OVER ()`.
+    /// Name binding writes it and adds it to the window that computes it.
+    WindowFunc {
+        function: FunctionId,
+        /// `f(*)`.
+        star: bool,
+        /// True when the function is an aggregate, as `sum` in `sum(x) OVER ()`.
+        aggregate: bool,
+        args: Vec<Expr>,
+        /// The FILTER condition, a boolean.
+        filter: Option<Expr>,
+        /// The position of the call's window in its query's list of windows (winref).
+        /// `sum(x) OVER (ORDER BY a)` and `sum(x) OVER (ORDER BY b)` differ only in this.
+        window: usize,
+        result: DialectType,
+        collation: CollationId,
+        input_collation: CollationId,
+    },
     /// An element or a slice of an array (SubscriptingRef). Example: `a[1]` or `a[2:3]`.
     /// `upper` has one item per subscript, and `lower` is empty for an element.
     /// A None item is a bound that the slice leaves out, as in `a[:3]`.
@@ -676,6 +730,9 @@ impl Typed {
             | Typed::Aggregate {
                 result, collation, ..
             }
+            | Typed::WindowFunc {
+                result, collation, ..
+            }
             | Typed::NullIf {
                 result, collation, ..
             }
@@ -716,6 +773,7 @@ impl Typed {
             | Typed::DistinctFrom { function, .. }
             | Typed::NullIf { function, .. }
             | Typed::Aggregate { function, .. }
+            | Typed::WindowFunc { function, .. }
             | Typed::ScalarArrayOp { function, .. } => Some(*function),
             Typed::MinMax { compare, .. } => Some(*compare),
             Typed::Const { .. }
@@ -787,6 +845,30 @@ impl Typed {
                         .zip(o2)
                         .all(|(a, b)| a.order == b.order && a.nulls == b.nulls)
             }
+            (
+                WindowFunc {
+                    function: f1,
+                    star: s1,
+                    aggregate: a1,
+                    args: _,
+                    filter: _,
+                    window: w1,
+                    result: r1,
+                    collation: c1,
+                    input_collation: i1,
+                },
+                WindowFunc {
+                    function: f2,
+                    star: s2,
+                    aggregate: a2,
+                    args: _,
+                    filter: _,
+                    window: w2,
+                    result: r2,
+                    collation: c2,
+                    input_collation: i2,
+                },
+            ) => f1 == f2 && s1 == s2 && a1 == a2 && w1 == w2 && r1 == r2 && c1 == c2 && i1 == i2,
             (
                 Const {
                     value: v1,
@@ -1171,6 +1253,7 @@ impl Typed {
                 | RowNullTest { .. }
                 | SqlValueFunction { .. }
                 | Aggregate { .. }
+                | WindowFunc { .. }
                 | SubscriptingRef { .. }
                 | ArraySubLink { .. }
                 | InlinableCall { .. },
@@ -1205,6 +1288,12 @@ impl Typed {
                 for term in order_by {
                     visit(&term.expr);
                 }
+                if let Some(filter) = filter {
+                    visit(filter);
+                }
+            }
+            Typed::WindowFunc { args, filter, .. } => {
+                args.iter().for_each(&mut *visit);
                 if let Some(filter) = filter {
                     visit(filter);
                 }
@@ -1303,6 +1392,14 @@ impl Typed {
                 }
                 for term in order_by {
                     visit(&mut term.expr)?;
+                }
+                if let Some(filter) = filter {
+                    visit(filter)?;
+                }
+            }
+            Typed::WindowFunc { args, filter, .. } => {
+                for arg in args {
+                    visit(arg)?;
                 }
                 if let Some(filter) = filter {
                     visit(filter)?;

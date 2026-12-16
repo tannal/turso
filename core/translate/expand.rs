@@ -1382,7 +1382,7 @@ pub(super) fn function_scan_table(
         crate::dialect::CallKind::SetReturning => true,
         // A function that returns one value is a one-row scan.
         crate::dialect::CallKind::Scalar => false,
-        crate::dialect::CallKind::Aggregate | crate::dialect::CallKind::Window => {
+        crate::dialect::CallKind::Aggregate | crate::dialect::CallKind::Window { .. } => {
             unreachable!("a call with no OVER in FROM is not an aggregate: binding refused it")
         }
     };
