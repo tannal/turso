@@ -1236,6 +1236,9 @@ pub enum AggContext {
     Native(crate::native_ext::AggregateState),
     /// A typed dialect's state for one aggregate call.
     Dialect(crate::dialect::DialectAggregateState),
+    /// The partition rows and state of a dialect window function such as `rank()`.
+    /// Boxed so that each Register stays small.
+    DialectWindow(Box<crate::dialect::DialectWindowPartition>),
 }
 
 impl AggContext {
@@ -1262,7 +1265,7 @@ impl AggContext {
     pub(crate) fn payload_mut(&mut self) -> &mut [Value] {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) | Self::Native(_) | Self::Dialect(_) => {
+            Self::External(_) | Self::Native(_) | Self::Dialect(_) | Self::DialectWindow(_) => {
                 panic!("payload_mut() called on extension aggregate")
             }
         }
@@ -1273,7 +1276,7 @@ impl AggContext {
     pub(crate) fn payload_vec_mut(&mut self) -> &mut Vec<Value> {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) | Self::Native(_) | Self::Dialect(_) => {
+            Self::External(_) | Self::Native(_) | Self::Dialect(_) | Self::DialectWindow(_) => {
                 panic!("payload_vec_mut() called on extension aggregate")
             }
         }
@@ -1283,7 +1286,7 @@ impl AggContext {
     pub fn payload(&self) -> &[Value] {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) | Self::Native(_) | Self::Dialect(_) => {
+            Self::External(_) | Self::Native(_) | Self::Dialect(_) | Self::DialectWindow(_) => {
                 panic!("payload() called on extension aggregate")
             }
         }

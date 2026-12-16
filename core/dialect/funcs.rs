@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use crate::types::ValueRef;
+use crate::types::{KeyInfo, ValueRef};
 use crate::vdbe::Register;
 use crate::{ast, Connection, IOResult, Result, Value};
 
@@ -93,9 +93,10 @@ pub type TableFuncRows = Box<dyn Iterator<Item = Result<IOResult<Vec<Value>>>> +
 
 /// A dialect window function, such as PostgreSQL's `rank()` (a pg_proc row with prokind `w`).
 /// Core keeps the partitions, the row order and the peers. The dialect computes the value.
+/// The function cannot read its window's frame, so core can compute it over any frame.
 pub trait DialectWindowFunc: Debug + Send + Sync {
     /// Creates the state for a new partition, before its first row.
-    fn start(&self) -> Box<dyn WindowState>;
+    fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn WindowState>>;
 }
 
 /// The state of one window call for one partition.
@@ -119,7 +120,7 @@ pub trait WindowPartition {
 
     /// True when the rows at `first` and `second` are equal in every ORDER BY key.
     /// All rows are peers when the window has no ORDER BY.
-    fn rows_are_peers(&self, first: i64, second: i64) -> Result<bool>;
+    fn rows_are_peers(&self, first: i64, second: i64) -> bool;
 
     /// Argument `index` of the call for the current row, in its type's stored form.
     fn argument(&self, index: usize) -> &Value;
@@ -334,6 +335,122 @@ pub struct DialectAggregateState(pub(crate) Box<dyn AggregateState>);
 impl PartialEq for DialectAggregateState {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self.0.as_ref(), other.0.as_ref())
+    }
+}
+
+/// One dialect window call, as its window's plan and instructions store it.
+#[derive(Debug)]
+pub struct DialectWindowCall {
+    pub site: CallSite,
+    pub func: Arc<dyn DialectWindowFunc>,
+    /// The sort order and collation of each ORDER BY key, which core uses to find peers. The
+    /// emitter fills it in only in the AggStep instruction.
+    pub(crate) peer_keys: Vec<KeyInfo>,
+}
+
+/// The rows of one partition that a partition function reads, and the function's state.
+/// The call's accumulator register holds it.
+///
+/// FIXME(pg-window-spill): PostgreSQL keeps the rows in a tuplestore, a row store that moves to
+/// a temporary file when it is large. This copy stays in memory, because a dialect function
+/// cannot wait for I/O in the middle of a read. It holds only peer groups and arguments.
+#[derive(Debug)]
+pub struct DialectWindowPartition {
+    state: Box<dyn WindowState>,
+    rows: PartitionRows,
+}
+
+/// The in-memory copy of one partition's rows, in the window's order.
+#[derive(Debug)]
+struct PartitionRows {
+    /// The peer group number of each row. Two rows are peers when they have the same number.
+    peer_groups: Vec<i64>,
+    /// The ORDER BY keys of the last row.
+    last_keys: Vec<Value>,
+    /// The call's arguments for each row, one row after the other.
+    arguments: Vec<Value>,
+    argument_count: usize,
+    /// The current row's position. -1 before the first value.
+    position: i64,
+}
+
+impl DialectWindowPartition {
+    pub(crate) fn start(call: &DialectWindowCall, context: &CallContext<'_>) -> Result<Self> {
+        Ok(Self {
+            state: call.func.start(context)?,
+            rows: PartitionRows {
+                peer_groups: Vec::new(),
+                last_keys: Vec::new(),
+                arguments: Vec::new(),
+                argument_count: call.site.arguments.len(),
+                position: -1,
+            },
+        })
+    }
+
+    /// Adds the partition's next row. `row` holds the ORDER BY keys, which `peer_keys`
+    /// compares, and then the call's arguments.
+    pub(crate) fn add_row(&mut self, row: &[Register], peer_keys: &[KeyInfo]) -> Result<()> {
+        let rows = &mut self.rows;
+        let (keys, arguments) = row.split_at(peer_keys.len());
+        assert_eq!(arguments.len(), rows.argument_count);
+        let keys = keys.iter().map(Register::get_value);
+        let group = match rows.peer_groups.last() {
+            None => 0,
+            Some(last) => {
+                let order = crate::types::compare_immutable(
+                    rows.last_keys.iter(),
+                    keys.clone(),
+                    peer_keys,
+                )?;
+                last + i64::from(order != Ordering::Equal)
+            }
+        };
+        rows.peer_groups.push(group);
+        rows.last_keys.clear();
+        rows.last_keys.extend(keys.cloned());
+        rows.arguments.extend(
+            arguments
+                .iter()
+                .map(|argument| argument.get_value().clone()),
+        );
+        Ok(())
+    }
+
+    /// Returns the value for the partition's next row. Core adds every row of the partition
+    /// before the first call.
+    pub(crate) fn next_value(&mut self, context: &CallContext<'_>) -> Result<Value> {
+        self.rows.position += 1;
+        assert!(
+            self.rows.position < self.rows.row_count(),
+            "a window function has a value for each row of its partition"
+        );
+        self.state.value(context, &self.rows)
+    }
+}
+
+impl PartialEq for DialectWindowPartition {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl WindowPartition for PartitionRows {
+    fn current_position(&self) -> i64 {
+        self.position
+    }
+
+    fn row_count(&self) -> i64 {
+        self.peer_groups.len() as i64
+    }
+
+    fn rows_are_peers(&self, first: i64, second: i64) -> bool {
+        self.peer_groups[first as usize] == self.peer_groups[second as usize]
+    }
+
+    fn argument(&self, index: usize) -> &Value {
+        assert!(index < self.argument_count);
+        &self.arguments[self.position as usize * self.argument_count + index]
     }
 }
 

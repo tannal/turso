@@ -1824,6 +1824,10 @@ mod typing {
     const RANK: FunctionId = FunctionId(3101);
     /// `series(n)` returns the rows 1 to n in one int column.
     const SERIES: FunctionId = FunctionId(9140);
+    /// A window function that returns its argument plus the partition's row count.
+    const ADD_ROW_COUNT: FunctionId = FunctionId(9132);
+    /// A window function that the test dialect does not implement.
+    const NOCODE_WINDOW: FunctionId = FunctionId(9133);
     const INT_FAMILY: OperatorFamily = OperatorFamily(1976);
     const TEXT_LT: (OperatorId, FunctionId) = (OperatorId(664), FunctionId(740));
     const TEXT_CMP: FunctionId = FunctionId(360);
@@ -2742,6 +2746,91 @@ mod typing {
         }
     }
 
+    #[derive(Debug)]
+    struct MockWindow {
+        function: FunctionId,
+        calls: Calls,
+    }
+
+    impl MockWindow {
+        fn name(&self) -> &'static str {
+            match self.function {
+                RANK => "rank",
+                ADD_ROW_COUNT => "add_row_count",
+                other => unreachable!("{other:?} is not an implemented window function"),
+            }
+        }
+
+        fn check_site(&self, site: &CallSite) {
+            assert_eq!(site.function, Some(self.function));
+            let site_types: Vec<TypeId> = site.arguments.iter().map(|ty| ty.ty.id).collect();
+            let args: &[TypeId] = match self.function {
+                RANK => &[],
+                ADD_ROW_COUNT => &[INT],
+                other => unreachable!("{other:?} is not an implemented window function"),
+            };
+            assert_eq!(site_types, args, "{}", self.name());
+            assert_eq!(site.result.ty.id, INT, "{}", self.name());
+        }
+    }
+
+    impl DialectWindowFunc for MockWindow {
+        fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn WindowState>> {
+            self.check_site(context.site);
+            count_call(&self.calls, &format!("{}.start", self.name()));
+            Ok(Box::new(MockWindowState {
+                window: MockWindow {
+                    function: self.function,
+                    calls: self.calls.clone(),
+                },
+                values: 0,
+                rank: 0,
+            }))
+        }
+    }
+
+    /// The state of one window function call for one partition: the count
+    /// of the values that it gave, and the rank of the last row.
+    #[derive(Debug)]
+    struct MockWindowState {
+        window: MockWindow,
+        values: i64,
+        rank: i64,
+    }
+
+    impl WindowState for MockWindowState {
+        fn value(
+            &mut self,
+            context: &CallContext<'_>,
+            partition: &dyn WindowPartition,
+        ) -> Result<Value> {
+            let window = &self.window;
+            window.check_site(context.site);
+            count_call(&window.calls, &format!("{}.value", window.name()));
+            // The engine asks for the value of each row, in order.
+            let position = partition.current_position();
+            assert_eq!(position, self.values);
+            assert!(position < partition.row_count());
+            self.values += 1;
+            Ok(match window.function {
+                RANK => {
+                    if position == 0 || !partition.rows_are_peers(position - 1, position) {
+                        self.rank = position + 1;
+                    }
+                    integer(self.rank)
+                }
+                ADD_ROW_COUNT => match partition.argument(0) {
+                    Value::Null => Value::Null,
+                    argument => {
+                        assert_stored(argument, INT);
+                        integer(int(argument) + partition.row_count())
+                    }
+                },
+                other => unreachable!("{other:?}"),
+            })
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct TypingDialect {
         typer: MockTyper,
@@ -3214,10 +3303,16 @@ mod typing {
         }
 
         fn window_func(&self, function: FunctionId) -> Result<Arc<dyn DialectWindowFunc>> {
-            Err(LimboError::NotSupported(format!(
-                "the test dialect has no implementation for window function {}",
-                function.0
-            )))
+            match function {
+                RANK | ADD_ROW_COUNT => Ok(Arc::new(MockWindow {
+                    function,
+                    calls: self.calls.clone(),
+                })),
+                other => Err(LimboError::NotSupported(format!(
+                    "the test dialect has no implementation for window function {}",
+                    other.0
+                ))),
+            }
         }
 
         fn table_func(&self, function: FunctionId) -> Result<Arc<dyn DialectTableFunc>> {
@@ -4087,6 +4182,21 @@ mod typing {
                 ("series", [INT | UNKNOWN]) => {
                     settle_argument(self, call, INT);
                     return Ok(chosen(SERIES, CallKind::SetReturning, INT));
+                }
+                ("add_row_count", [INT | UNKNOWN]) => {
+                    settle_argument(self, call, INT);
+                    return Ok(chosen(
+                        ADD_ROW_COUNT,
+                        CallKind::Window { aggregate: false },
+                        INT,
+                    ));
+                }
+                ("nocode_window", []) => {
+                    return Ok(chosen(
+                        NOCODE_WINDOW,
+                        CallKind::Window { aggregate: false },
+                        INT,
+                    ))
                 }
                 _ => {}
             }
@@ -5584,8 +5694,24 @@ fn typer_chooses_window_calls() {
             "type_node Column",
             "finish SortOrGroup",
             "window_definition",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
         ],
-        Some("the test dialect has no implementation for window function 3101"),
+        None,
+    );
+    // The engine asks for the code of a window function when the window of
+    // the call is bound.
+    check(
+        "SELECT nocode_window() OVER (ORDER BY a) FROM t",
+        &[
+            "call nocode_window() over",
+            "type_node Column",
+            "finish SortOrGroup",
+            "window_definition",
+        ],
+        Some("the test dialect has no implementation for window function 9133"),
     );
     // An aggregate call with OVER is complete like an aggregate call, when
     // its window is bound.
@@ -5677,6 +5803,62 @@ fn typer_runs_aggregates_over_windows() {
     check(
         "SELECT a, sum(a) OVER (PARTITION BY a) + 1 FROM t ORDER BY sum(a) OVER (PARTITION BY a) + 1, a",
         &["1|3", "1|3", "3|4", "2|5", "2|5"],
+    );
+}
+
+/// Core adds every row of a partition before it asks a window function for each row's value,
+/// in the window's order. Each partition has its own state.
+#[test]
+fn typer_runs_window_functions() {
+    let (dialect, _db, conn) = typed_tables_db("typer_runs_window_functions.db");
+    conn.execute("INSERT INTO t VALUES (1, 'z'), (2, NULL)")
+        .unwrap();
+    dialect.reset_calls();
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT a, rank() OVER (ORDER BY a) FROM t ORDER BY a",
+        &["1|1", "1|1", "2|3", "2|3", "3|5"],
+    );
+    for (name, calls) in [("rank.start", 1), ("rank.value", 5)] {
+        assert_eq!(dialect.calls(name), calls, "{name}");
+    }
+    dialect.reset_calls();
+    // The frame of the call decides nothing for a window function.
+    check(
+        "SELECT a, b, rank() OVER (PARTITION BY a ORDER BY b ROWS CURRENT ROW) FROM t ORDER BY a, b",
+        &["1|'z'|1", "1|'x'|2", "2|NULL|1", "2|'Y'|2", "3|NULL|1"],
+    );
+    for (name, calls) in [("rank.start", 3), ("rank.value", 5)] {
+        assert_eq!(dialect.calls(name), calls, "{name}");
+    }
+    // All rows are peers in a window with no ORDER BY.
+    check("SELECT DISTINCT rank() OVER () FROM t", &["1"]);
+    // The function reads its argument for the current row.
+    check(
+        "SELECT a, add_row_count(a) OVER (PARTITION BY b) FROM t ORDER BY a, 2",
+        &["1|2", "1|2", "2|3", "2|4", "3|5"],
+    );
+    check(
+        "SELECT add_row_count(a) OVER (ORDER BY a) FROM u ORDER BY a",
+        &["NULL", "4", "6"],
+    );
+    // A window function and an aggregate with the same OVER clause, and
+    // the value of a window function as an operand.
+    check(
+        "SELECT a, rank() OVER w + 10, count(*) OVER w FROM t WINDOW w AS (ORDER BY a) ORDER BY a",
+        &["1|11|2", "1|11|2", "2|13|4", "2|13|4", "3|15|5"],
+    );
+    // A query with no rows has no partition.
+    dialect.reset_calls();
+    check("SELECT rank() OVER () FROM t WHERE a < 0", &[]);
+    assert_eq!(dialect.calls("rank.start"), 0);
+    let error = typed_error(
+        &conn,
+        "SELECT rank() OVER (ORDER BY a ROWS 1 PRECEDING) FROM t",
+    );
+    assert_eq!(
+        error.to_string(),
+        "a window frame with an offset is not supported"
     );
 }
 

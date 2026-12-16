@@ -2114,33 +2114,56 @@ fn bind_typed_window(
     let crate::dialect::CallKind::Window { aggregate } = chosen.kind else {
         unreachable!("bind_typed_call binds only a window call here");
     };
-    let func = if aggregate {
-        check_typed_window_frame(&window.frame)?;
-        let arguments: Vec<ast::ValueType> = args
+    let site = crate::dialect::CallSite {
+        function: Some(function),
+        arguments: args
             .iter()
             .map(|arg| typing.value_type(arg, binding.tables.as_deref()))
-            .collect();
-        crate::function::AccumulatorFunc::Agg(crate::function::AggFunc::Dialect(Arc::new(
-            crate::dialect::DialectAggregate {
-                site: crate::dialect::CallSite {
-                    function: Some(function),
-                    arguments,
-                    result: chosen.result,
-                    input_collation: chosen.input_collation,
-                },
-                func: resolver
-                    .catalog
-                    .typer()
-                    .agg_func(crate::dialect::AggregateRequest::Function(function))?,
-            },
-        )))
+            .collect(),
+        result: chosen.result,
+        input_collation: chosen.input_collation,
+    };
+    let (func, window) = if aggregate {
+        check_typed_aggregate_frame(&window.frame)?;
+        let func = resolver
+            .catalog
+            .typer()
+            .agg_func(crate::dialect::AggregateRequest::Function(function))?;
+        let aggregate = crate::dialect::DialectAggregate { site, func };
+        (
+            crate::function::AccumulatorFunc::Agg(crate::function::AggFunc::Dialect(Arc::new(
+                aggregate,
+            ))),
+            window,
+        )
     } else {
-        resolver.catalog.typer().window_func(function)?;
-        // FIXME(pg-window): PostgreSQL runs a window function such as rank() in its WindowAgg
-        // node. Core windows run dialect aggregates but no dialect window functions yet.
-        return Err(crate::dialect::typer::typer_gap_error(
-            "a window function call",
-        ));
+        let func = resolver.catalog.typer().window_func(function)?;
+        check_typed_frame_has_no_offset(&window.frame)?;
+        crate::turso_assert!(
+            filter_over.filter_clause.is_none(),
+            "the typer refuses a FILTER of a window function"
+        );
+        // A dialect window function cannot read the frame, so the call's frame changes nothing.
+        // A frame over the whole partition makes core add every row before it asks for the first
+        // value, so the function can read the row count, as ntile(2) must.
+        let window = crate::translate::plan::Window {
+            frame: crate::translate::plan::Frame {
+                mode: ast::FrameMode::Rows,
+                start: ast::FrameBound::UnboundedPreceding,
+                end: ast::FrameBound::UnboundedFollowing,
+                exclude: None,
+            },
+            ..window
+        };
+        let call = crate::dialect::DialectWindowCall {
+            site,
+            func,
+            peer_keys: Vec::new(),
+        };
+        (
+            crate::function::AccumulatorFunc::DialectWindow(Arc::new(call)),
+            window,
+        )
     };
     // As in PostgreSQL, calls whose windows have the same PARTITION BY, ORDER BY and frame
     // share one window: `sum(a) OVER w, count(*) OVER w`.
@@ -2217,20 +2240,8 @@ fn contains_window_call<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Result<boo
 
 /// Rejects a frame over which core windows cannot compute a dialect aggregate as the dialect
 /// does.
-fn check_typed_window_frame(frame: &crate::translate::plan::Frame) -> Result<()> {
-    let has_offset = [&frame.start, &frame.end].into_iter().any(|bound| {
-        matches!(
-            bound,
-            ast::FrameBound::Preceding(_) | ast::FrameBound::Following(_)
-        )
-    });
-    if has_offset {
-        // FIXME(pg-window): PostgreSQL fails with 22013 for a negative or NULL offset and compares
-        // a RANGE offset with the key type's in_range function. Core has SQLite's offset rules.
-        return Err(LimboError::NotSupported(
-            "a window frame with an offset is not supported".to_string(),
-        ));
-    }
+fn check_typed_aggregate_frame(frame: &crate::translate::plan::Frame) -> Result<()> {
+    check_typed_frame_has_no_offset(frame)?;
     if !matches!(frame.start, ast::FrameBound::UnboundedPreceding) {
         // FIXME(pg-moving-aggregate): when the frame start moves, PostgreSQL removes rows with
         // the aggregate's inverse transition function (aggminvtransfn) or restarts the frame.
@@ -2245,6 +2256,25 @@ fn check_typed_window_frame(frame: &crate::translate::plan::Frame) -> Result<()>
         // Core restarts such a frame for each row, and no typed dialect test covers that.
         return Err(LimboError::NotSupported(
             "a window frame with EXCLUDE is not supported".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects a typed window frame with an offset, as in `ROWS 1 PRECEDING`.
+fn check_typed_frame_has_no_offset(frame: &crate::translate::plan::Frame) -> Result<()> {
+    let has_offset = [&frame.start, &frame.end].into_iter().any(|bound| {
+        matches!(
+            bound,
+            ast::FrameBound::Preceding(_) | ast::FrameBound::Following(_)
+        )
+    });
+    if has_offset {
+        // FIXME(pg-window): PostgreSQL fails with 22013 for a negative or NULL offset and compares
+        // a RANGE offset with the key type's in_range function. Core has SQLite's offset rules.
+        // PostgreSQL checks the offset for rank() too, which does not read the frame.
+        return Err(LimboError::NotSupported(
+            "a window frame with an offset is not supported".to_string(),
         ));
     }
     Ok(())

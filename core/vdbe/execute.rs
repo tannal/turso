@@ -8936,6 +8936,9 @@ pub(super) fn op_agg_step(
             _ => {}
         }
     }
+    if let AccumulatorFunc::DialectWindow(call) = &data.func {
+        return op_window_step_dialect(state, data, call, connection);
+    }
     op_agg_step_slow(state, data)
 }
 
@@ -8969,6 +8972,46 @@ fn op_agg_step_dialect(
     let args = &state.registers[data.col..data.col + aggregate.site.arguments.len()];
     group.0.step(&context, args)?;
     *state.registers.write(data.acc_reg) = Register::Aggregate(AggContext::Dialect(group));
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// AggStep for a typed dialect's window function: adds the row to the partition copy that the
+/// function reads. The window adds every row of a partition before it asks for a value.
+#[inline(never)]
+fn op_window_step_dialect(
+    state: &mut ProgramState,
+    data: &AggStepData,
+    call: &crate::dialect::DialectWindowCall,
+    connection: &Arc<Connection>,
+) -> InsnResult {
+    // Take the partition out of its register while it reads the other registers.
+    let accumulator = std::mem::replace(
+        &mut *state.registers.write(data.acc_reg),
+        Register::Value(Value::Null),
+    );
+    let mut partition = match accumulator {
+        Register::Aggregate(AggContext::DialectWindow(partition)) => partition,
+        Register::Value(Value::Null) => {
+            let times = state.times_of_statement(connection);
+            let context = crate::dialect::CallContext {
+                site: &call.site,
+                connection,
+                times,
+            };
+            Box::new(crate::dialect::DialectWindowPartition::start(
+                call, &context,
+            )?)
+        }
+        other => unreachable!("{other:?} is not the partition of a window function"),
+    };
+    let width = call.peer_keys.len() + call.site.arguments.len();
+    partition.add_row(
+        &state.registers[data.col..data.col + width],
+        &call.peer_keys,
+    )?;
+    *state.registers.write(data.acc_reg) =
+        Register::Aggregate(AggContext::DialectWindow(partition));
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -9221,6 +9264,28 @@ pub(super) fn op_agg_final(
     if let AccumulatorFunc::Window(win_func) = func {
         return op_window_value(state, acc_reg, dest_reg, win_func);
     }
+    if let AccumulatorFunc::DialectWindow(call) = func {
+        assert!(
+            matches!(insn, Insn::AggValue { .. }),
+            "the window of a window function of the dialect reads its values with AggValue"
+        );
+        let times = state.times_of_statement(connection);
+        let context = crate::dialect::CallContext {
+            site: &call.site,
+            connection,
+            times,
+        };
+        let value = match &mut *state.registers.write(acc_reg) {
+            Register::Aggregate(AggContext::DialectWindow(partition)) => {
+                partition.next_value(&context)?
+            }
+            other => unreachable!("{other:?} is not the partition of a window function"),
+        };
+        value.check_length_limit()?;
+        state.registers.set_value(dest_reg, value);
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
     let func = func.expect_agg();
 
     if let AggFunc::Dialect(aggregate) = func {
@@ -9276,7 +9341,10 @@ pub(super) fn op_agg_final(
     match &mut *accumulator {
         Register::Aggregate(agg) => {
             let value = match agg {
-                AggContext::External(_) | AggContext::Native(_) | AggContext::Dialect(_) => {
+                AggContext::External(_)
+                | AggContext::Native(_)
+                | AggContext::Dialect(_)
+                | AggContext::DialectWindow(_) => {
                     unreachable!("external aggregates are finalized above")
                 }
                 AggContext::Builtin(payload) => match func {

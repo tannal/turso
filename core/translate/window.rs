@@ -2526,17 +2526,7 @@ fn emit_window_full_scan(
     let scan_peer =
         (compare_peers && order_by_len > 0).then(|| program.alloc_registers(order_by_len));
     if let Some(current_peer) = current_peer {
-        for (i, (expr, _, _)) in window.order_by.iter().enumerate() {
-            let Expr::Column { column, .. } = expr else {
-                unreachable!("window ORDER BY expressions are buffer columns after rewrite");
-            };
-            program.emit_insn(Insn::Column {
-                cursor_id: cursors.csr_current,
-                column: *column,
-                dest: current_peer + i,
-                default: None,
-            });
-        }
+        emit_order_by_keys(program, window, cursors.csr_current, current_peer);
     }
 
     program.emit_insn(Insn::Null {
@@ -2598,19 +2588,7 @@ fn emit_window_full_scan(
             } else {
                 let current_peer = current_peer.expect("allocated above");
                 let scan_peer = scan_peer.expect("allocated above");
-                for (i, (expr, _, _)) in window.order_by.iter().enumerate() {
-                    let Expr::Column { column, .. } = expr else {
-                        unreachable!(
-                            "window ORDER BY expressions are buffer columns after rewrite"
-                        );
-                    };
-                    program.emit_insn(Insn::Column {
-                        cursor_id: scan_cursor,
-                        column: *column,
-                        dest: scan_peer + i,
-                        default: None,
-                    });
-                }
+                emit_order_by_keys(program, window, scan_cursor, scan_peer);
                 let (reg_a, reg_b) = (current_peer.min(scan_peer), current_peer.max(scan_peer));
                 program.emit_insn(Insn::Compare {
                     start_reg_a: reg_a,
@@ -3155,18 +3133,7 @@ fn emit_window_op(
         // whole partition is one group, so this just loops to EOF.
         let temp_start = (order_by_len > 0).then(|| {
             let temp_start = program.alloc_registers(order_by_len);
-            for (i, (expr, _, _)) in window.order_by.iter().enumerate() {
-                if let Expr::Column { column, .. } = expr {
-                    program.emit_insn(Insn::Column {
-                        cursor_id: cursor_for_op,
-                        column: *column,
-                        dest: temp_start + i,
-                        default: None,
-                    });
-                } else {
-                    unreachable!("expected Column in window.order_by, got {:?}", expr);
-                }
-            }
+            emit_order_by_keys(program, window, cursor_for_op, temp_start);
             temp_start
         });
         emit_if_new_peer(
@@ -3446,6 +3413,36 @@ fn emit_function_step(
                     }),
                 });
             }
+            AccumulatorFunc::DialectWindow(call) => {
+                // The step reads the row's ORDER BY keys, to find its peers, then the arguments.
+                let peer_keys =
+                    build_order_by_key_info(window, &plan.table_references, &t_ctx.resolver)?;
+                let row_start = program.alloc_registers(peer_keys.len() + args.len());
+                emit_order_by_keys(program, window, read_csr, row_start);
+                if let Some(base) = arg_load_start {
+                    program.emit_insn(Insn::Copy {
+                        src_reg: base,
+                        dst_reg: row_start + peer_keys.len(),
+                        extra_amount: args.len() - 1,
+                    });
+                }
+                program.emit_insn(Insn::AggStep {
+                    data: Box::new(AggStepData {
+                        acc_reg,
+                        col: row_start,
+                        delimiter: 0,
+                        func: AccumulatorFunc::DialectWindow(Arc::new(
+                            crate::dialect::DialectWindowCall {
+                                site: call.site.clone(),
+                                func: call.func.clone(),
+                                peer_keys,
+                            },
+                        )),
+                        collation: CollationSeq::BINARY,
+                        minmax_keeps_best_reg: None,
+                    }),
+                });
+            }
         }
     }
 
@@ -3456,6 +3453,28 @@ fn emit_function_step(
     t_ctx.resolver.expr_to_reg_cache_enabled = cache_was_enabled;
 
     Ok(())
+}
+
+/// Loads the window's ORDER BY keys of the row at `cursor` into the registers from `dest`.
+fn emit_order_by_keys(
+    program: &mut ProgramBuilder,
+    window: &crate::translate::plan::Window,
+    cursor: CursorID,
+    dest: usize,
+) {
+    for (i, (key, _, _)) in window.order_by.iter().enumerate() {
+        let Expr::Column { column, .. } = key else {
+            unreachable!(
+                "window ORDER BY expressions are buffer columns after rewrite, got {key:?}"
+            );
+        };
+        program.emit_insn(Insn::Column {
+            cursor_id: cursor,
+            column: *column,
+            dest: dest + i,
+            default: None,
+        });
+    }
 }
 
 /// Returns the window call's arguments, after the rewrite that made them read the source
