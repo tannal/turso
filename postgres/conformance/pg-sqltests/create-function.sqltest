@@ -4372,7 +4372,6 @@ expect {
     2|2
 }
 
-@compat-gap "syntax:window-function"
 test calls-in-a-window-function-a-with-query-and-limit {
     CREATE TABLE t (id int PRIMARY KEY, a int, v text);
     INSERT INTO t VALUES (1, 1, 'x'), (2, 2, 'y'), (3, 2, 'z');
@@ -4390,10 +4389,6 @@ expect {
     3
     1
     2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 test calls-in-in-exists-and-aggregates {

@@ -71,7 +71,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    the dialect's typer does not type a window function call yet
+    a window frame with an offset is not supported
 }
 
 

@@ -642,8 +642,9 @@ impl ParseState<'_> {
                 }
             }
         }
-        // FIXME(pg-typed-call): window and set-returning calls need a WindowFunc and a
-        // FuncExpr with funcretset. The typed tree has neither, so the tree has no type for them.
+        // Name binding writes the Aggregate or WindowFunc node after it checks where the call is.
+        // FIXME(pg-typed-call): a set-returning call, as in `SELECT generate_series(1, 3)`, needs
+        // a FuncExpr with funcretset. The typed tree has no such node, so the call has no type.
         let args: Vec<Box<Expr>> = fargs.into_iter().map(Box::new).collect();
         *node = if agg_star {
             assert!(args.is_empty(), "f(*) has no arguments");

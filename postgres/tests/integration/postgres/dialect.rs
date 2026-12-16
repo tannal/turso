@@ -1754,9 +1754,6 @@ fn test_postgres_check_constraint(db: TempDatabase) {
 }
 
 // ==================== WINDOW FUNCTIONS ====================
-//
-// FIXME(pg-typer-hooks): window calls fail with 0A000 until the typer types them. Each test
-// keeps PostgreSQL 18.7's answer, to assert in place of the refusal then.
 
 /// The SQLSTATE of the error of `sql`, from its prepare or from its run.
 fn sqlstate_of(conn: &turso_pg::Connection, sql: &str) -> String {
@@ -1787,13 +1784,12 @@ fn values_10_20_30(conn: &turso_pg::Connection) {
 fn test_postgres_window_count_over(db: TempDatabase) {
     let conn = db.connect_postgres();
     salaries(&conn);
-    // PostgreSQL 18.7: eng|2, eng|2, sales|1.
     assert_eq!(
-        sqlstate_of(
+        rows_of(
             &conn,
             "SELECT dept, COUNT(*) OVER (PARTITION BY dept) FROM t ORDER BY id"
         ),
-        "0A000"
+        ["eng|2", "eng|2", "sales|1"]
     );
 }
 
@@ -1801,13 +1797,12 @@ fn test_postgres_window_count_over(db: TempDatabase) {
 fn test_postgres_window_sum_partition(db: TempDatabase) {
     let conn = db.connect_postgres();
     salaries(&conn);
-    // PostgreSQL 18.7: eng|100|300, eng|200|300, sales|150|150.
     assert_eq!(
-        sqlstate_of(
+        rows_of(
             &conn,
             "SELECT dept, salary, SUM(salary) OVER (PARTITION BY dept) FROM t ORDER BY id"
         ),
-        "0A000"
+        ["eng|100|300", "eng|200|300", "sales|150|150"]
     );
 }
 
@@ -1815,14 +1810,13 @@ fn test_postgres_window_sum_partition(db: TempDatabase) {
 fn test_postgres_window_min_max_over(db: TempDatabase) {
     let conn = db.connect_postgres();
     salaries(&conn);
-    // PostgreSQL 18.7: eng|100|100|200, eng|200|100|200, sales|150|150|150.
     assert_eq!(
-        sqlstate_of(
+        rows_of(
             &conn,
             "SELECT dept, salary, MIN(salary) OVER (PARTITION BY dept), \
              MAX(salary) OVER (PARTITION BY dept) FROM t ORDER BY id"
         ),
-        "0A000"
+        ["eng|100|100|200", "eng|200|100|200", "sales|150|150|150"]
     );
 }
 
@@ -1830,13 +1824,12 @@ fn test_postgres_window_min_max_over(db: TempDatabase) {
 fn test_postgres_window_sum_order_by(db: TempDatabase) {
     let conn = db.connect_postgres();
     values_10_20_30(&conn);
-    // PostgreSQL 18.7: 10|10, 20|30, 30|60.
     assert_eq!(
-        sqlstate_of(
+        rows_of(
             &conn,
             "SELECT val, SUM(val) OVER (ORDER BY id) FROM t ORDER BY id"
         ),
-        "0A000"
+        ["10|10", "20|30", "30|60"]
     );
 }
 
@@ -1844,10 +1837,9 @@ fn test_postgres_window_sum_order_by(db: TempDatabase) {
 fn test_postgres_window_empty_over(db: TempDatabase) {
     let conn = db.connect_postgres();
     values_10_20_30(&conn);
-    // PostgreSQL 18.7: 10|60, 20|60, 30|60.
     assert_eq!(
-        sqlstate_of(&conn, "SELECT val, SUM(val) OVER () FROM t ORDER BY id"),
-        "0A000"
+        rows_of(&conn, "SELECT val, SUM(val) OVER () FROM t ORDER BY id"),
+        ["10|60", "20|60", "30|60"]
     );
 }
 
@@ -1855,19 +1847,30 @@ fn test_postgres_window_empty_over(db: TempDatabase) {
 fn test_postgres_window_avg_partition(db: TempDatabase) {
     let conn = db.connect_postgres();
     salaries(&conn);
-    // PostgreSQL 18.7: eng|150.0000000000000000 (twice), sales|150.0000000000000000.
+    // The cast gives the text of the numeric value, which a row has in its
+    // stored form.
     assert_eq!(
-        sqlstate_of(
+        rows_of(
             &conn,
-            "SELECT dept, AVG(salary) OVER (PARTITION BY dept) FROM t ORDER BY id"
+            "SELECT dept, (AVG(salary) OVER (PARTITION BY dept))::text FROM t ORDER BY id"
         ),
-        "0A000"
+        [
+            "eng|150.0000000000000000",
+            "eng|150.0000000000000000",
+            "sales|150.0000000000000000"
+        ]
     );
 }
 
 // PostgreSQL rejects `1e308::float8 * 10` as an overflow, so the rows are
 // written with 'Infinity'::float8. A frame with both positive and negative
 // infinity produces NaN.
+//
+// tursopg refuses a frame of an aggregate whose head moves with 0A000
+// (FIXME(pg-moving-aggregate) and FIXME(pg-window) in name binding). The
+// test keeps each statement and the answer of PostgreSQL 18.7, so that it
+// fails when such frames are built: then assert the answer in place of the
+// refusal.
 #[turso_macros::test(mvcc)]
 fn test_postgres_window_sum_avg_are_finite_after_infinite_values_leave_frame(db: TempDatabase) {
     let conn = db.connect_postgres();

@@ -16,7 +16,6 @@ setup data {
 }
 
 @setup data
-@compat-gap "syntax:window-function"
 test sum-window-over-lateral-output {
     SELECT t1.a, s.c, sum(s.c) OVER (ORDER BY t1.a, s.c) FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s ORDER BY 1, 2;
 }
@@ -25,10 +24,6 @@ expect {
     2|20|30
     2|30|60
     3|40|100
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 @setup data

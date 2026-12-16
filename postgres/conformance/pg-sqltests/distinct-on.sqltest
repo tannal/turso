@@ -894,7 +894,6 @@ expect {
 }
 
 @setup grouped_rows
-@compat-gap "syntax:window-function"
 test window-function-with-a-key-that-is-not-in-the-select-list {
     SELECT DISTINCT ON (a) b, sum(b) OVER (ORDER BY a, b) FROM tg ORDER BY a, b;
     SELECT DISTINCT ON (a) b, sum(b) OVER (ORDER BY a, b) FROM tg GROUP BY a, b ORDER BY a, b;
@@ -906,8 +905,4 @@ expect {
     10|10
     5|35
     1|36
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }

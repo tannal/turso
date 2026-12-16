@@ -52,7 +52,6 @@ expect @tursopg error {
 }
 
 @setup data
-@compat-gap "syntax:window-function"
 test window-running-sum-inside-lateral {
     SELECT t1.a, s.c, s.running FROM t1, LATERAL (SELECT c, sum(c) OVER (ORDER BY c ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running FROM t2 WHERE t2.a = t1.a) AS s ORDER BY 1, 2;
 }
@@ -64,13 +63,8 @@ expect {
     3|40|40
     3|40|80
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
-}
 
 @setup data
-@compat-gap "syntax:window-function"
 test window-reads-outer-column-in-argument {
     SELECT t1.a, s.c, s.v FROM t1, LATERAL (SELECT c, max(c + t1.a) OVER () AS v FROM t2 WHERE t2.a = 2) AS s WHERE t1.a < 3 ORDER BY 1, 2;
 }
@@ -81,10 +75,6 @@ expect {
     2|20|32
     2|25|32
     2|30|32
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 @setup data
@@ -103,7 +93,6 @@ expect @tursopg error {
 }
 
 @setup data
-@compat-gap "syntax:window-function"
 test window-partition-inside-lateral {
     SELECT t1.a, s.a, s.c, s.total FROM t1, LATERAL (SELECT a, c, sum(c) OVER (PARTITION BY a) AS total FROM t2 WHERE t2.a <= t1.a) AS s WHERE t1.a = 2 ORDER BY 2, 3;
 }
@@ -112,10 +101,6 @@ expect {
     2|2|20|75
     2|2|25|75
     2|2|30|75
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 @setup data

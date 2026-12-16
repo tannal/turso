@@ -2692,7 +2692,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    the dialect's typer does not type a window function call yet
+    a window frame with an offset is not supported
 }
 
 test window-range-offset-over-date-is-an-error {
@@ -2731,7 +2731,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    the dialect's typer does not type a window function call yet
+    a window frame with an offset is not supported
 }
 
 # A text compared with a time or timestamp takes the column's type first:
@@ -3321,17 +3321,12 @@ test error-order-by-position-past-the-select-list-of-a-union {
 @sqlstate 42P10
 expect error {}
 
-@compat-gap "syntax:window-function"
 test order-by-constant-inside-a-window-is-not-a-position {
     SELECT sum(x) OVER (ORDER BY 'k') FROM (VALUES (1), (2)) AS v(x);
 }
 expect {
     3
     3
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 setup distinct_rows {

@@ -78,7 +78,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    the dialect's typer does not type a window function call yet
+    function first_value\(anyelement\) is not supported
 }
 
 @setup moods

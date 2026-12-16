@@ -368,7 +368,6 @@ expect {
     3 days
 }
 
-@compat-gap "function:sum"
 @setup tv
 test sum-of-interval-window {
     SELECT id, sum(i) OVER (ORDER BY id)::text FROM t ORDER BY id;
@@ -377,10 +376,6 @@ expect {
     1|1 day 02:00:00
     2|1 day -01:00:00
     3|1 day -01:00:00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 @compat-gap "function:avg"
@@ -395,7 +390,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    the dialect's typer does not type a window function call yet
+    a window frame with an offset is not supported
 }
 
 @setup tv

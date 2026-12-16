@@ -1001,7 +1001,12 @@ fn named_window_basic() {
           INSERT INTO emp VALUES (1, 'eng', 100), (2, 'eng', 200), (3, 'sales', 150);\n\
           SELECT dept, salary, SUM(salary) OVER w FROM emp WINDOW w AS (PARTITION BY dept);\n",
     );
-    assert_window_refused(&output);
+    assert_eq!(output.status.code(), Some(0));
+    let out = stdout(&output);
+    // eng partition total = 300
+    assert!(out.contains("300"), "expected window sum 300, got: {out}");
+    // sales partition total = 150
+    assert!(out.contains("150"), "expected window sum 150, got: {out}");
 }
 
 #[test]
@@ -1014,6 +1019,17 @@ fn named_window_row_number() {
     assert_window_refused(&output);
 }
 
+/// FIXME(pg-window): tursopg rejects window functions such as row_number(). PostgreSQL 18.7
+/// runs the query and returns the row numbers 1, 2 and 3.
+fn assert_window_refused(output: &Output) {
+    assert_eq!(output.status.code(), Some(1));
+    let out = stdout(output);
+    assert!(
+        out.contains("function row_number() is not supported"),
+        "expected the refusal of a window function call, got: {out}"
+    );
+}
+
 #[test]
 fn named_window_multiple_functions_same_window() {
     let output = run_tursopg(
@@ -1021,7 +1037,12 @@ fn named_window_multiple_functions_same_window() {
           INSERT INTO vals VALUES (10), (20), (30);\n\
           SELECT x, SUM(x) OVER w, AVG(x) OVER w FROM vals WINDOW w AS (ORDER BY x);\n",
     );
-    assert_window_refused(&output);
+    assert_eq!(output.status.code(), Some(0));
+    let out = stdout(&output);
+    // Running sums: 10, 30, 60
+    assert!(out.contains("10"), "expected running sum 10, got: {out}");
+    assert!(out.contains("30"), "expected running sum 30, got: {out}");
+    assert!(out.contains("60"), "expected running sum 60, got: {out}");
 }
 
 #[test]
@@ -1033,7 +1054,12 @@ fn named_window_multiple_definitions() {
           FROM data \
           WINDOW w1 AS (PARTITION BY grp), w2 AS ();\n",
     );
-    assert_window_refused(&output);
+    assert_eq!(output.status.code(), Some(0));
+    let out = stdout(&output);
+    // w1 partitioned sums: a=3, b=3
+    assert!(out.contains("3"), "expected partition sum, got: {out}");
+    // w2 unpartitioned count = 3 for all rows
+    assert!(out.contains("3"), "expected total count 3, got: {out}");
 }
 
 #[test]
@@ -1044,20 +1070,12 @@ fn named_window_running_total() {
           INSERT INTO seq VALUES (1, 10), (2, 20), (3, 30);\n\
           SELECT id, SUM(val) OVER w FROM seq WINDOW w AS (ORDER BY id);\n",
     );
-    assert_window_refused(&output);
-}
-
-/// FIXME(pg-window): tursopg refuses every window function call. PostgreSQL 18.7 runs
-/// these queries.
-fn assert_window_refused(output: &Output) {
-    assert_eq!(output.status.code(), Some(1));
-    let out = stdout(output);
-    // A window aggregate and a 'w' function (row_number) are refused in two places.
-    assert!(
-        out.contains("does not type a window function call yet")
-            || out.contains("function row_number() is not supported"),
-        "expected the refusal of a window function call, got: {out}"
-    );
+    assert_eq!(output.status.code(), Some(0));
+    let out = stdout(&output);
+    // Running totals: 10, 30, 60
+    assert!(out.contains("10"), "expected running total 10, got: {out}");
+    assert!(out.contains("30"), "expected running total 30, got: {out}");
+    assert!(out.contains("60"), "expected running total 60, got: {out}");
 }
 
 // ---------------------------------------------------------------------------
