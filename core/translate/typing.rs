@@ -85,6 +85,18 @@ impl TyperHandle {
         }
     }
 
+    /// Calls [StatementTypingState::type_node]. Does nothing without a typer.
+    pub(super) fn type_node(
+        &self,
+        node: &mut Expr,
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => typing.type_node(node, tables),
+            None => Ok(()),
+        }
+    }
+
     /// Calls [StatementTypingState::finish_expr].
     pub(crate) fn finish(
         &self,

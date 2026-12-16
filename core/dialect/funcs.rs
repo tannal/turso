@@ -80,6 +80,10 @@ pub trait AggregateState: Debug + Send + Sync {
 
     /// The aggregate's value for the group. Called once, after the last row.
     fn finish(&mut self, context: &CallContext<'_>) -> Result<Value>;
+
+    /// The aggregate's value for the rows so far. Keeps the state, so that core can add rows
+    /// and ask again. Core calls it for `sum(x) OVER (ORDER BY y)` each time a frame is complete.
+    fn value(&mut self, context: &CallContext<'_>) -> Result<Value>;
 }
 
 /// The rows of one call of a function in FROM.

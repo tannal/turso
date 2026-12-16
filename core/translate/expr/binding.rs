@@ -1721,7 +1721,17 @@ fn bind_typed_call(
         )?;
     }
     if let Some(filter) = filter {
-        bind_and_type(binding, filter, &parts_scope, resolver, typing)?;
+        // FILTER cannot hold a window call, even in a select list: `count(*) FILTER (WHERE
+        // rank() OVER () > 1)` fails in PostgreSQL.
+        let filter_scope = BindScope {
+            allows_windows: false,
+            in_window_definition: false,
+            completion: FinishMode::Place(crate::dialect::ExprClauseKind::Condition {
+                clause: "FILTER",
+            }),
+            ..parts_scope
+        };
+        bind_and_type(binding, filter, &filter_scope, resolver, typing)?;
         typing.finish_expr(
             filter,
             crate::dialect::ExprClauseKind::Condition { clause: "FILTER" },
@@ -1955,13 +1965,14 @@ fn bind_typed_aggregate(
             },
         ));
     }
-    let mut nested = false;
-    for part in args
+    let parts: Vec<&Expr> = args
         .iter()
         .map(|arg| &**arg)
         .chain(order_by.iter().chain(&within_group).map(|term| &*term.expr))
         .chain(filter_over.filter_clause.as_deref())
-    {
+        .collect();
+    let mut nested = false;
+    for part in &parts {
         walk_expr(part, &mut |node: &Expr| -> Result<WalkControl> {
             if let Expr::Typed(typed) = node {
                 if let ast::Typed::Aggregate { levels_up, .. } = &**typed {
@@ -1976,6 +1987,14 @@ fn bind_typed_aggregate(
             MisusedAggregate,
             "aggregate function calls cannot be nested"
         );
+    }
+    if contains_window_call(parts.into_iter())? {
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::WindowCallNotAllowed {
+                function: name.as_str(),
+                place: crate::dialect::WindowCallPlace::AggregateArgument,
+            },
+        ));
     }
     let is_within_group = !within_group.is_empty();
     let distinct = matches!(distinctness, Some(ast::Distinctness::Distinct));
@@ -2029,10 +2048,9 @@ fn bind_typed_aggregate(
     Ok(())
 }
 
-/// Binds the call `expr` with an OVER clause, for which the typer chose
-/// `chosen`: a window function, or an aggregate function
-/// (transformWindowFuncCall in PostgreSQL). Binds and types the window of
-/// the call.
+/// Binds a call with OVER into an [ast::Typed::WindowFunc] node, as PostgreSQL's
+/// transformWindowFuncCall does. Binds and types the call's window, and adds the call to the
+/// query's window that has the same definition.
 fn bind_typed_window(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
@@ -2041,13 +2059,27 @@ fn bind_typed_window(
     resolver: &Resolver<'_>,
     typing: &StatementTypingState,
 ) -> Result<()> {
-    let (name, over) = match expr {
+    let (name, star, args, filter_over) = match std::mem::take(expr) {
         Expr::FunctionCall {
-            name, filter_over, ..
+            name,
+            distinctness,
+            args,
+            order_by,
+            within_group,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => {
+            crate::turso_assert!(
+                distinctness.is_none() && order_by.is_empty() && within_group.is_empty(),
+                "the typer refuses DISTINCT, ORDER BY and WITHIN GROUP in a call with OVER"
+            );
+            (name, false, args, filter_over)
         }
-        | Expr::FunctionCallStar {
-            name, filter_over, ..
-        } => (name.as_str(), filter_over.over_clause.as_deref()),
+        Expr::FunctionCallStar {
+            name,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => (name, true, vec![], filter_over),
         _ => unreachable!("the typer keeps the call node of a call with an OVER clause"),
     };
     let (true, Some(query)) = (scope.allows_windows, scope.query) else {
@@ -2058,29 +2090,164 @@ fn bind_typed_window(
         };
         return Err(resolver.catalog.dialect.refusal_error(
             crate::dialect::Refusal::WindowCallNotAllowed {
-                function: name,
+                function: name.as_str(),
                 place,
             },
         ));
     };
-    let over = over.expect("the typer chooses a window call only for a call with an OVER clause");
-    let _window = bind_typed_window_of_call(binding, over, query, scope, resolver, typing)?;
+    let args: Vec<Expr> = args.into_iter().map(|arg| *arg).collect();
+    if contains_window_call(args.iter())? {
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::WindowCallNotAllowed {
+                function: name.as_str(),
+                place: crate::dialect::WindowCallPlace::WindowCallArgument,
+            },
+        ));
+    }
+    let over = filter_over
+        .over_clause
+        .expect("the typer chooses a window call only for a call with an OVER clause");
+    let window = bind_typed_window_of_call(binding, &over, query, scope, resolver, typing)?;
     let crate::dialect::CallTarget::Function(function) = chosen.target else {
         unreachable!("the typer resolves a call with an OVER clause to a function");
     };
-    if matches!(
-        chosen.kind,
-        crate::dialect::CallKind::Window { aggregate: false }
-    ) {
+    let crate::dialect::CallKind::Window { aggregate } = chosen.kind else {
+        unreachable!("bind_typed_call binds only a window call here");
+    };
+    let func = if aggregate {
+        check_typed_window_frame(&window.frame)?;
+        let arguments: Vec<ast::ValueType> = args
+            .iter()
+            .map(|arg| typing.value_type(arg, binding.tables.as_deref()))
+            .collect();
+        crate::function::AccumulatorFunc::Agg(crate::function::AggFunc::Dialect(Arc::new(
+            crate::dialect::DialectAggregate {
+                site: crate::dialect::CallSite {
+                    function: Some(function),
+                    arguments,
+                    result: chosen.result,
+                    input_collation: chosen.input_collation,
+                },
+                func: resolver
+                    .catalog
+                    .typer()
+                    .agg_func(crate::dialect::AggregateRequest::Function(function))?,
+            },
+        )))
+    } else {
         resolver.catalog.typer().window_func(function)?;
+        // FIXME(pg-window): PostgreSQL runs a window function such as rank() in its WindowAgg
+        // node. Core windows run dialect aggregates but no dialect window functions yet.
+        return Err(crate::dialect::typer::typer_gap_error(
+            "a window function call",
+        ));
+    };
+    // As in PostgreSQL, calls whose windows have the same PARTITION BY, ORDER BY and frame
+    // share one window: `sum(a) OVER w, count(*) OVER w`.
+    let window = {
+        let mut linked = query.windows.borrow_mut();
+        let windows = &mut linked.0;
+        match windows
+            .iter()
+            .position(|listed| listed.has_same_definition(&window))
+        {
+            Some(index) => index,
+            None => {
+                windows.push(window);
+                windows.len() - 1
+            }
+        }
+    };
+    *expr = Expr::Typed(Box::new(ast::Typed::WindowFunc {
+        function,
+        star,
+        aggregate,
+        args,
+        filter: filter_over.filter_clause.map(|filter| *filter),
+        window,
+        result: chosen.result.ty,
+        collation: chosen.result.collation,
+        input_collation: chosen.input_collation,
+    }));
+    if binding.inlinable_calls > 0 {
+        // The window list stores a copy of this call below, so inline the bodies first.
+        inline_sql_function_bodies(expr)?;
     }
-    // FIXME(pg-window): PostgreSQL computes the call in a WindowAgg node
-    // (nodeWindowAgg.c). The windows of a query of the engine take a
-    // function of the engine only: they must take the code of an aggregate
-    // function or of a window function of the dialect.
-    Err(crate::dialect::typer::typer_gap_error(
-        "a window function call",
-    ))
+    // The copy in the window list needs the call's collations, so finish the call here. They
+    // come only from the arguments, so finishing the clause again later gives the same ones.
+    typing.finish_expr(
+        expr,
+        crate::dialect::ExprClauseKind::Result,
+        binding.tables.as_deref(),
+    )?;
+    // PostgreSQL computes equal calls in one window once, unless they are volatile.
+    let is_listed = !expr_is_volatile(expr, resolver)? && {
+        let linked = query.windows.borrow();
+        linked.0[window]
+            .functions
+            .iter()
+            .any(|listed| exprs_are_equivalent(&listed.original_expr, expr))
+    };
+    if !is_listed {
+        query.windows.borrow_mut().0[window].functions.push(
+            crate::translate::plan::WindowFunction {
+                func,
+                original_expr: expr.clone(),
+                rewritten: None,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// True when one of the bound `exprs` holds a call with OVER of the same query.
+/// A window call in a subquery is a column of that subquery's plan, so it does not count.
+fn contains_window_call<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Result<bool> {
+    let mut found = false;
+    for expr in exprs {
+        walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
+            if let Expr::Typed(typed) = node {
+                found |= matches!(**typed, ast::Typed::WindowFunc { .. });
+            }
+            Ok(WalkControl::Continue)
+        })?;
+    }
+    Ok(found)
+}
+
+/// Rejects a frame over which core windows cannot compute a dialect aggregate as the dialect
+/// does.
+fn check_typed_window_frame(frame: &crate::translate::plan::Frame) -> Result<()> {
+    let has_offset = [&frame.start, &frame.end].into_iter().any(|bound| {
+        matches!(
+            bound,
+            ast::FrameBound::Preceding(_) | ast::FrameBound::Following(_)
+        )
+    });
+    if has_offset {
+        // FIXME(pg-window): PostgreSQL fails with 22013 for a negative or NULL offset and compares
+        // a RANGE offset with the key type's in_range function. Core has SQLite's offset rules.
+        return Err(LimboError::NotSupported(
+            "a window frame with an offset is not supported".to_string(),
+        ));
+    }
+    if !matches!(frame.start, ast::FrameBound::UnboundedPreceding) {
+        // FIXME(pg-moving-aggregate): when the frame start moves, PostgreSQL removes rows with
+        // the aggregate's inverse transition function (aggminvtransfn) or restarts the frame.
+        // A dialect aggregate has no inverse step.
+        return Err(LimboError::NotSupported(
+            "a window frame that does not start at UNBOUNDED PRECEDING is not supported"
+                .to_string(),
+        ));
+    }
+    if frame.exclude.is_some() {
+        // FIXME(pg-window): PostgreSQL skips the excluded rows when it adds the frame's rows.
+        // Core restarts such a frame for each row, and no typed dialect test covers that.
+        return Err(LimboError::NotSupported(
+            "a window frame with EXCLUDE is not supported".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Binds and types the window `over` of a call of `query`: its PARTITION
@@ -2241,6 +2408,7 @@ fn bind_typed_window_keys(
             crate::dialect::ExprClauseKind::SortOrGroup,
             binding.tables.as_deref(),
         )?;
+        inline_calls_of_window_part(binding, key)?;
     }
     Ok(())
 }
@@ -2274,7 +2442,20 @@ fn bind_typed_window_frame(
         }
     }
     let keys: Vec<&Expr> = order_by.iter().map(|(key, _, _)| key).collect();
-    typing.window_frame(frame, &keys, binding.tables.as_deref())
+    typing.window_frame(frame, &keys, binding.tables.as_deref())?;
+    for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
+        if let ast::FrameBound::Preceding(offset) | ast::FrameBound::Following(offset) = bound {
+            inline_calls_of_window_part(binding, offset)?;
+        }
+    }
+    Ok(())
+}
+
+/// Inlines SQL function calls in a window key or frame offset ([inline_calls]).
+/// The window keeps the part for the planner and no clause holds it, so it is inlined here.
+fn inline_calls_of_window_part(binding: &NameBinding<'_, '_, '_>, part: &mut Expr) -> Result<()> {
+    let inlinable_calls = binding.inlinable_calls;
+    inline_calls(part, Analyzed { inlinable_calls })
 }
 
 /// Looks up the dialect aggregate of `call` and stores it for the planner. Fails with 0A000 when

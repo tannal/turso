@@ -38,6 +38,8 @@ const SUBQUERY_NAMESPACE: NamespaceRef = NamespaceRef::root_of(SUBQUERY_DATABASE
 
 struct WindowSubqueryContext<'a> {
     resolver: &'a Resolver<'a>,
+    /// The query's tables before the rewrite. The typer reads column types from them.
+    tables: &'a TableReferences,
     subquery_order_by: &'a mut Vec<(Box<Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
     subquery_result_columns: &'a mut Vec<ResultSetColumn>,
     subquery_id: &'a TableInternalId,
@@ -212,6 +214,7 @@ fn split_window_layer(
 
     let mut ctx = WindowSubqueryContext {
         resolver,
+        tables: &outer_plan.table_references,
         subquery_order_by: &mut subquery_order_by,
         subquery_result_columns: &mut subquery_result_columns,
         subquery_id: &subquery_id,
@@ -264,13 +267,16 @@ fn split_window_layer(
     // and no other columns are selected (e.g., "SELECT count() OVER () FROM products"),
     // `subquery_result_columns` may be empty. Add a constant expression to keep the query valid.
     if subquery_result_columns.is_empty() {
+        let mut expr = Expr::Literal(Literal::Numeric("0".to_string()));
+        // A new expression, so the typer must type it.
+        resolver.typing.type_node(&mut expr, None)?;
         subquery_result_columns.push(ResultSetColumn {
-            expr: Expr::Literal(Literal::Numeric("0".to_string())),
+            value_type: resolver.typing.value_type(&expr, None),
+            expr,
             alias: None,
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            value_type: None,
             name_source: NameSource::Expression,
         });
     }
@@ -418,9 +424,11 @@ fn rewrite_terminal_expr(
         top_level_expr,
         &mut |expr: &mut Expr| -> crate::Result<WalkControl> {
             match expr {
-                Expr::FunctionCall { filter_over, .. }
-                | Expr::FunctionCallStar { filter_over, .. } => {
-                    if filter_over.over_clause.is_none() {
+                Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. } | Expr::Typed(_) => {
+                    let Some(has_over_clause) = call_has_over_clause(expr) else {
+                        return Ok(WalkControl::Continue);
+                    };
+                    if !has_over_clause {
                         // If the expression is a standard aggregate (non-window), push it down
                         // to the subquery.
                         if aggregates
@@ -509,6 +517,22 @@ fn rewrite_terminal_expr(
     )
 }
 
+/// True when the call has an OVER clause, None when `expr` is not a call.
+/// A typed dialect's call is a Typed::Aggregate or a Typed::WindowFunc node.
+fn call_has_over_clause(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. } => {
+            Some(filter_over.over_clause.is_some())
+        }
+        Expr::Typed(typed) => match &**typed {
+            crate::ast::Typed::Aggregate { .. } => Some(false),
+            crate::ast::Typed::WindowFunc { .. } => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Find the `WindowFunction` entry that this expression corresponds to.
 /// Returns an entry that has not been rewritten yet when one exists.
 fn find_window_function_entry<'a>(
@@ -558,6 +582,23 @@ fn rewrite_expr_referencing_current_window(
     expr: &mut Expr,
     func: &AccumulatorFunc,
 ) -> crate::Result<RewrittenWindowCall> {
+    if let Expr::Typed(typed) = expr {
+        // A typed node refers to its window by index, so it has no OVER clause to rewrite.
+        let crate::ast::Typed::WindowFunc { args, filter, .. } = &mut **typed else {
+            unreachable!("only a call with an OVER clause can reference a window");
+        };
+        for arg in args.iter_mut() {
+            push_into_source_subquery(arg, ctx)?;
+        }
+        if let Some(filter) = filter {
+            push_into_source_subquery(filter, ctx)?;
+        }
+        let filter_expr = filter.clone();
+        return Ok(RewrittenWindowCall {
+            expr: expr.clone(),
+            filter_expr,
+        });
+    }
     let filter_over = match expr {
         Expr::FunctionCall {
             args,
@@ -708,12 +749,16 @@ fn push_new_subquery_column(
         // layer of the rewrite replaces it with a column of its own subquery.
         // NameSource::Expression would name it after that column.
         name_source: NameSource::of(&subquery_expr, None),
+        // The subquery column has its expression's type, which only the typer knows.
+        value_type: ctx
+            .resolver
+            .typing
+            .value_type(&subquery_expr, Some(ctx.tables)),
         expr: subquery_expr,
         alias: None,
         implicit_column_name: None,
         written_name: None,
         contains_aggregates,
-        value_type: None,
     });
 }
 
@@ -2086,9 +2131,8 @@ fn collect_expressions_referencing_subquery<'a>(
             root_expr,
             &mut |expr: &Expr| -> crate::Result<WalkControl> {
                 match expr {
-                    Expr::FunctionCall { filter_over, .. }
-                    | Expr::FunctionCallStar { filter_over, .. } => {
-                        if filter_over.over_clause.is_some() {
+                    Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. } | Expr::Typed(_) => {
+                        if call_has_over_clause(expr) == Some(true) {
                             return Ok(WalkControl::SkipChildren);
                         }
                     }
@@ -3293,23 +3337,7 @@ fn emit_function_step(
             continue;
         }
         let acc_reg = acc_start + i;
-        let args: Vec<Expr> = match func.current_expr() {
-            Expr::FunctionCall {
-                args,
-                name: _name,
-                distinctness: _distinctness,
-                order_by: _order_by,
-                within_group: _within_group,
-                filter_over: _filter_over,
-                schema_expr: _schema_expr,
-            } => args.iter().map(|a| (**a).clone()).collect(),
-            Expr::FunctionCallStar {
-                name: _name,
-                filter_over: _filter_over,
-                schema_expr: _schema_expr,
-            } => vec![],
-            _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
-        };
+        let args = window_call_arguments(func.current_expr());
 
         // Load each argument from the frame cursor into a fresh register.
         // Most arguments are one buffered column; JSON subtype-producing
@@ -3430,6 +3458,32 @@ fn emit_function_step(
     Ok(())
 }
 
+/// Returns the window call's arguments, after the rewrite that made them read the source
+/// subquery.
+fn window_call_arguments(call: &Expr) -> Vec<Expr> {
+    match call {
+        Expr::FunctionCall {
+            args,
+            name: _name,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+            schema_expr: _schema_expr,
+        } => args.iter().map(|a| (**a).clone()).collect(),
+        Expr::FunctionCallStar {
+            name: _name,
+            filter_over: _filter_over,
+            schema_expr: _schema_expr,
+        } => vec![],
+        Expr::Typed(typed) => match &**typed {
+            crate::ast::Typed::WindowFunc { args, .. } => args.clone(),
+            other => unreachable!("{other:?} is no call with an OVER clause"),
+        },
+        _ => unreachable!("a window call is a FunctionCall, FunctionCallStar or WindowFunc node"),
+    }
+}
+
 /// Emit the code that takes one row back out of each function's running
 /// total (an AGGINVERSE step), for the row leaving the frame at its start.
 /// This is the mirror image of `emit_function_step`, which adds a row at
@@ -3459,23 +3513,7 @@ fn emit_function_inverse(
 
     for (i, func) in window.functions.iter().enumerate() {
         let acc_reg = acc_start + i;
-        let args: Vec<Expr> = match func.current_expr() {
-            Expr::FunctionCall {
-                args,
-                name: _name,
-                distinctness: _distinctness,
-                order_by: _order_by,
-                within_group: _within_group,
-                filter_over: _filter_over,
-                schema_expr: _schema_expr,
-            } => args.iter().map(|a| (**a).clone()).collect(),
-            Expr::FunctionCallStar {
-                name: _name,
-                filter_over: _filter_over,
-                schema_expr: _schema_expr,
-            } => vec![],
-            _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
-        };
+        let args = window_call_arguments(func.current_expr());
 
         let arg_load_start = (!args.is_empty()).then(|| program.alloc_registers(args.len()));
         if let Some(base) = arg_load_start {

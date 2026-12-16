@@ -674,6 +674,7 @@ impl DialectAggFunc for PgAggregateCode {
                 variadic: false,
             },
             is_internal: transition_type == INTERNALOID,
+            final_reads_only: self.aggregate.aggfinalmodify == 'r',
             no_value: matches!(value, Value::Null),
             value,
             internal: Mutex::new(None),
@@ -690,6 +691,8 @@ struct PgAggregateState {
     final_site: Site,
     /// The transition type is `internal`. The state is in `internal` and `value` stays NULL.
     is_internal: bool,
+    /// True when the final function only reads the transition value (aggfinalmodify `r`).
+    final_reads_only: bool,
     value: Value,
     /// No row set the value yet: the initial value is NULL and the transition has not run.
     no_value: bool,
@@ -767,8 +770,36 @@ impl AggregateState for PgAggregateState {
 
     /// Port of `finalize_aggregate` (nodeAgg.c).
     fn finish(&mut self, context: &CallContext<'_>) -> Result<Value> {
+        self.final_value(context, false)
+    }
+
+    /// Port of `finalize_windowaggregate` (nodeWindowAgg.c). The transition value stays for the
+    /// next row.
+    fn value(&mut self, context: &CallContext<'_>) -> Result<Value> {
+        // FIXME(pg-moving-aggregate): when the final function changes the transition value,
+        // PostgreSQL uses the moving-aggregate functions or rejects the call. Every built-in
+        // normal aggregate has aggfinalmodify `r`, and tursopg has no CREATE AGGREGATE.
+        assert!(
+            self.final_reads_only,
+            "the final function of an aggregate with an OVER clause only reads the state"
+        );
+        self.final_value(context, true)
+    }
+}
+
+impl PgAggregateState {
+    /// Runs the final function on the transition value. Keeps the transition value when `keep`
+    /// is true.
+    fn final_value(&mut self, context: &CallContext<'_>, keep: bool) -> Result<Value> {
+        let transition_value = |state: &mut Self| {
+            if keep {
+                state.value.clone()
+            } else {
+                std::mem::replace(&mut state.value, Value::Null)
+            }
+        };
         let Some((row, port)) = self.finish else {
-            return Ok(std::mem::replace(&mut self.value, Value::Null));
+            return Ok(transition_value(self));
         };
         if row.proisstrict && self.value_is_null() {
             return Ok(Value::Null);
@@ -779,8 +810,8 @@ impl AggregateState for PgAggregateState {
             return Ok(Value::Null);
         }
         self.arguments.clear();
-        self.arguments
-            .push(std::mem::replace(&mut self.value, Value::Null));
+        let value = transition_value(self);
+        self.arguments.push(value);
         self.arguments.extend((0..extra).map(|_| Value::Null));
         let session = ConnectionSession::of_call(context)?;
         self.call(port, &self.final_site, &session)
@@ -1055,7 +1086,11 @@ impl AggregateState for ArraySublinkState {
         Ok(())
     }
 
-    fn finish(&mut self, _context: &CallContext<'_>) -> Result<Value> {
+    fn finish(&mut self, context: &CallContext<'_>) -> Result<Value> {
+        self.value(context)
+    }
+
+    fn value(&mut self, _context: &CallContext<'_>) -> Result<Value> {
         make_array_result_any(
             self.state
                 .as_ref()

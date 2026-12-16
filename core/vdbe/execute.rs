@@ -9224,26 +9224,36 @@ pub(super) fn op_agg_final(
     let func = func.expect_agg();
 
     if let AggFunc::Dialect(aggregate) = func {
-        crate::turso_assert_eq!(
-            acc_reg,
-            dest_reg,
-            "a dialect aggregate's state gives its value once"
-        );
         let times = state.times_of_statement(connection);
         let context = crate::dialect::CallContext {
             site: &aggregate.site,
             connection,
             times,
         };
-        let accumulator = std::mem::replace(
-            &mut *state.registers.write(acc_reg),
-            Register::Value(Value::Null),
-        );
-        let value = match accumulator {
-            Register::Aggregate(AggContext::Dialect(mut group)) => group.0.finish(&context)?,
-            // A group with no rows has the initial state.
-            Register::Value(Value::Null) => aggregate.func.start(&context)?.finish(&context)?,
-            other => unreachable!("{other:?} is not a dialect aggregate's state"),
+        let value = if matches!(insn, Insn::AggValue { .. }) {
+            // The window can add more rows after this value, so the state stays in its register.
+            match &mut *state.registers.write(acc_reg) {
+                Register::Aggregate(AggContext::Dialect(group)) => group.0.value(&context)?,
+                // A frame with no rows has the initial state.
+                Register::Value(Value::Null) => aggregate.func.start(&context)?.value(&context)?,
+                other => unreachable!("{other:?} is not a dialect aggregate's state"),
+            }
+        } else {
+            crate::turso_assert_eq!(
+                acc_reg,
+                dest_reg,
+                "a dialect aggregate's state gives its value once"
+            );
+            let accumulator = std::mem::replace(
+                &mut *state.registers.write(acc_reg),
+                Register::Value(Value::Null),
+            );
+            match accumulator {
+                Register::Aggregate(AggContext::Dialect(mut group)) => group.0.finish(&context)?,
+                // A group with no rows has the initial state.
+                Register::Value(Value::Null) => aggregate.func.start(&context)?.finish(&context)?,
+                other => unreachable!("{other:?} is not a dialect aggregate's state"),
+            }
         };
         value.check_length_limit()?;
         state.registers.set_value(dest_reg, value);

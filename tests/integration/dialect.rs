@@ -2687,9 +2687,20 @@ mod typing {
         }
 
         fn finish(&mut self, context: &CallContext<'_>) -> Result<Value> {
+            self.result(context, "finish")
+        }
+
+        fn value(&mut self, context: &CallContext<'_>) -> Result<Value> {
+            self.result(context, "value")
+        }
+    }
+
+    impl MockAggregateState {
+        /// Returns the aggregate's value for the rows so far, and counts a call of `method`.
+        fn result(&self, context: &CallContext<'_>, method: &str) -> Result<Value> {
             let aggregate = &self.aggregate;
             aggregate.check_site(context.site);
-            count_call(&aggregate.calls, &format!("{}.finish", aggregate.name()));
+            count_call(&aggregate.calls, &format!("{}.{method}", aggregate.name()));
             Ok(match aggregate.function {
                 COUNT_STAR | COUNT => integer(self.count),
                 SUM => self.sum.map_or(Value::Null, integer),
@@ -5576,14 +5587,20 @@ fn typer_chooses_window_calls() {
         ],
         Some("the test dialect has no implementation for window function 3101"),
     );
+    // An aggregate call with OVER is complete like an aggregate call, when
+    // its window is bound.
     check(
         "SELECT sum(a) OVER () FROM t",
         &[
             "type_node Column",
             "call sum(integer) over",
             "window_definition",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
         ],
-        Some("does not type a window function call yet"),
+        None,
     );
     // The window of the call copies a named window, whose keys are bound
     // and typed one time. The typer types the offset of a frame.
@@ -5601,7 +5618,7 @@ fn typer_chooses_window_calls() {
             "type_node Literal",
             "window_frame Rows 1",
         ],
-        Some("does not type a window function call yet"),
+        Some("a window frame with an offset is not supported"),
     );
     // The typer refuses a window that does not exist.
     check(
@@ -5622,6 +5639,48 @@ fn typer_chooses_window_calls() {
     );
 }
 
+/// Core asks the state of an aggregate call with OVER for its value each time a frame is
+/// complete. The state stays between the frames of a partition, and each partition has its own.
+#[test]
+fn typer_runs_aggregates_over_windows() {
+    let (dialect, _db, conn) = typed_tables_db("typer_runs_aggregates_over_windows.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT a, sum(a) OVER (ORDER BY a), count(*) OVER () FROM t ORDER BY a",
+        &["1|1|3", "2|3|3", "3|6|3"],
+    );
+    for (name, calls) in [
+        ("sum.start", 1),
+        ("sum.step", 3),
+        ("sum.value", 3),
+        ("sum.finish", 0),
+        ("count_star.step", 3),
+        // The rows of a window with no ORDER BY are peers, and have one
+        // frame.
+        ("count_star.value", 1),
+    ] {
+        assert_eq!(dialect.calls(name), calls, "{name}");
+    }
+    conn.execute("INSERT INTO t VALUES (1, 'z'), (2, NULL)")
+        .unwrap();
+    dialect.reset_calls();
+    check(
+        "SELECT a, count(b) FILTER (WHERE a < 3) OVER (PARTITION BY a) FROM t ORDER BY a",
+        &["1|2", "1|2", "2|1", "2|1", "3|0"],
+    );
+    // The partition whose rows FILTER drops has the value of a new state.
+    for (name, calls) in [("count.start", 3), ("count.step", 4), ("count.value", 3)] {
+        assert_eq!(dialect.calls(name), calls, "{name}");
+    }
+    // The value of the call is an operand of the code of the dialect, and a
+    // key of the sort of the query.
+    check(
+        "SELECT a, sum(a) OVER (PARTITION BY a) + 1 FROM t ORDER BY sum(a) OVER (PARTITION BY a) + 1, a",
+        &["1|3", "1|3", "3|4", "2|5", "2|5"],
+    );
+}
+
+/// The typer types each parameter.
 #[test]
 fn typer_types_parameters() {
     let (dialect, _db, conn) = typing_db("typer_types_parameters.db");

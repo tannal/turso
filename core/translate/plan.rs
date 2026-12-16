@@ -3555,6 +3555,10 @@ pub(super) enum OutputColumnNames {
     /// sqlite3ViewGetColumnNames() names the columns of a view after it
     /// resolves names, as CREATE TABLE AS does.
     Resolved,
+    /// As [OutputColumnNames::AsWritten], for a subquery that the planner builds, such as the
+    /// subquery that the window rewrite builds. No SQL text names its columns, so a column with
+    /// no name is named after its position (`column1`), also in a typed statement.
+    PlannerMade,
 }
 
 /// The columns a query gives an outer query.
@@ -3600,7 +3604,7 @@ pub(super) fn query_output_columns(
                 .and_then(|names| names.get(column_index).cloned())
                 .or_else(|| {
                     match names {
-                        OutputColumnNames::AsWritten => {
+                        OutputColumnNames::AsWritten | OutputColumnNames::PlannerMade => {
                             result_column.subquery_column_name(table_references)
                         }
                         OutputColumnNames::Resolved => {
@@ -3659,7 +3663,7 @@ fn typed_query_output_columns(
             .and_then(|names| names.get(column_index).cloned())
             .or_else(|| {
                 match names {
-                    OutputColumnNames::AsWritten => {
+                    OutputColumnNames::AsWritten | OutputColumnNames::PlannerMade => {
                         result_column.subquery_column_name(table_references)
                     }
                     OutputColumnNames::Resolved => {
@@ -3667,9 +3671,16 @@ fn typed_query_output_columns(
                     }
                 }
                 .map(String::from)
-            })
-            // A typed dialect's parser or binding names each result column.
-            .expect("a typed result column has a name");
+            });
+        let name = match names {
+            OutputColumnNames::PlannerMade => {
+                name.unwrap_or_else(|| default_column_name(column_index))
+            }
+            // A typed dialect's parser or binding names each result column of a statement.
+            OutputColumnNames::AsWritten | OutputColumnNames::Resolved => {
+                name.expect("a typed result column has a name")
+            }
+        };
         let mut column = Column::new(
             name,
             String::new(),
@@ -3871,7 +3882,8 @@ impl JoinedTable {
             && crate::schema::ident::same(self.table.ident_rules(), self.table.name(), table_name)
     }
 
-    /// Creates a new TableReference for a subquery from a SelectPlan.
+    /// Creates a TableReference for a subquery that the planner builds from a SelectPlan, such
+    /// as the subquery that the window rewrite builds.
     pub(super) fn new_subquery(
         identifier: String,
         plan: SelectPlan,
@@ -3881,7 +3893,7 @@ impl JoinedTable {
     ) -> Result<Self> {
         let plan = Plan::Select(Box::new(plan));
         let (columns, renamed_columns) =
-            subquery_output_columns(&plan, None, OutputColumnNames::AsWritten, resolver)?;
+            subquery_output_columns(&plan, None, OutputColumnNames::PlannerMade, resolver)?;
 
         let table = Table::FromClauseSubquery(Arc::new(FromClauseSubquery {
             name: identifier.clone(),
