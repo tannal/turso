@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::funcs::{
     AggregateRequest, DialectAggFunc, DialectArrayOps, DialectCompareFunc, DialectScalarFunc,
-    DialectTableFunc, IoCoercion, ScalarRequest,
+    DialectTableFunc, DialectWindowFunc, IoCoercion, ScalarRequest,
 };
 use crate::namespace::NamespaceRef;
 use crate::security::roles::UsageRole;
@@ -18,7 +18,8 @@ use crate::{ast, Result};
 pub use ast::typed::{
     AssignKind, AssignTarget, CallKind, CallResolution, CallTarget, ExprClauseKind,
     FunctionProperties, FunctionVolatility, KeyOrder, KeyRequirement, OperatorFamily,
-    ResultListUse, SequenceFunction, Strategy, UnifyKind,
+    ResultListUse, SequenceFunction, Strategy, UnifyKind, WindowBase, WindowBaseParts,
+    WindowDefinition,
 };
 
 /// A dialect's type system, returned by [super::Dialect::typer]. SQLite has none.
@@ -130,6 +131,10 @@ pub trait DialectTyper {
     /// Example: `sum(price)`, or `ARRAY(SELECT x FROM t)`.
     fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>>;
 
+    /// Returns a window function, such as `rank()` in `rank() OVER (ORDER BY x)`.
+    /// Fails with 0A000 when the dialect does not implement the function.
+    fn window_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectWindowFunc>>;
+
     /// Returns a function that returns rows.
     /// Example: `SELECT * FROM generate_series(1, 3)`.
     fn table_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectTableFunc>>;
@@ -231,6 +236,21 @@ pub trait StatementTyper {
         call: &mut ast::Expr,
         context: &dyn ast::ColumnTypes,
     ) -> Result<CallResolution>;
+
+    /// Checks a window definition against the named window that it copies.
+    /// Example: PostgreSQL rejects `WINDOW w AS (ORDER BY a), v AS (w ORDER BY b)` with 42P20,
+    /// and `OVER (nosuch)` with 42704.
+    fn window_definition(&self, definition: &WindowDefinition<'_>) -> Result<()>;
+
+    /// Checks a window frame and casts its offsets. `order_by` are the window's ORDER BY keys.
+    /// Example: `RANGE BETWEEN 1 PRECEDING AND CURRENT ROW` needs exactly one ORDER BY key,
+    /// and with an int4 key the offset 1 is cast for in_range(int4, int4, int4, bool, bool).
+    fn window_frame(
+        &mut self,
+        frame: &mut ast::FrameClause,
+        order_by: &[&ast::Expr],
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()>;
 
     /// Applies the rule of the clause that the expression is in (`place`).
     /// Example: PostgreSQL has no truthy values. `WHERE 't'` is cast to boolean and `WHERE 1`

@@ -40,6 +40,12 @@ pub enum Refusal<'a> {
         window: bool,
         kind: super::SelfReference,
     },
+    /// A call with OVER in a place that cannot compute it, such as `WHERE rank() OVER () = 1`.
+    /// `function` is the called name.
+    WindowCallNotAllowed {
+        function: &'a str,
+        place: WindowCallPlace,
+    },
     /// No table in scope has `column`. `table` is the written qualifier, if any.
     /// - `row_of_table`: a table name in scope, when the name is that alone or `table.*`.
     ///   PostgreSQL reads `SELECT t FROM t` as the table's row. Turso fails with 0A000.
@@ -70,6 +76,19 @@ pub enum Refusal<'a> {
     ReservedObjectName { name: &'a str },
 }
 
+/// Where a rejected call with OVER is ([Refusal::WindowCallNotAllowed]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCallPlace {
+    /// A clause such as `WHERE`, when the caller knows its name.
+    Clause(Option<&'static str>),
+    /// The PARTITION BY, ORDER BY or frame of a window.
+    WindowDefinition,
+    /// An argument of a call with OVER, as in `sum(rank() OVER ()) OVER ()`.
+    WindowCallArgument,
+    /// An argument of an aggregate, as in `sum(rank() OVER ())`.
+    AggregateArgument,
+}
+
 impl Refusal<'_> {
     /// SQLite's error for the refusal.
     pub fn sqlite_error(&self) -> LimboError {
@@ -92,7 +111,8 @@ impl Refusal<'_> {
             Self::CompoundColumnCount { .. }
             | Self::ScalarSubqueryColumnCount { .. }
             | Self::NoConflictTarget { .. }
-            | Self::ReservedObjectName { .. } => LimboError::ParseError,
+            | Self::ReservedObjectName { .. }
+            | Self::WindowCallNotAllowed { .. } => LimboError::ParseError,
         };
         variant(match self {
             Self::MissingInsertColumn { table, column } => {
@@ -132,6 +152,9 @@ impl Refusal<'_> {
                 "misuse of {} function",
                 if *window { "window" } else { "aggregate" }
             ),
+            Self::WindowCallNotAllowed { function, .. } => {
+                format!("misuse of window function {function}()")
+            }
             Self::MissingColumn {
                 table: Some(table),
                 column,

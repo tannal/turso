@@ -29,7 +29,7 @@ use crate::namespace::acl::UsageCheck;
 use crate::typing::{Oid, TyperState};
 use turso_core::dialect::{
     AggregateState, CallContext, CallSite, DialectAggFunc, DialectArrayOps, DialectCompareFunc,
-    DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, TableFuncRows,
+    DialectScalarFunc, DialectTableFunc, DialectWindowFunc, IoCoercion, NodeOp, TableFuncRows,
 };
 use turso_core::{ast, Connection, IOResult, LimboError, Register, Result, Value, ValueRef};
 use turso_pg_catalog::{PgAggregate, PgProc, PgType};
@@ -604,6 +604,17 @@ pub(crate) fn aggregate_code(
             )
         }
     }
+}
+
+/// Returns the PostgreSQL window function `function` for
+/// [turso_core::dialect::DialectTyper::window_func].
+pub(crate) fn window_func(
+    typer: &PgTyper,
+    function: ast::FunctionId,
+) -> Result<Arc<dyn DialectWindowFunc>> {
+    // No window function has an implementation yet.
+    typer.typer().require_implementation(function.0)?;
+    unreachable!("no window function has an implementation")
 }
 
 /// Runs one aggregate call, as nodeAgg.c does. Core applies DISTINCT, ORDER BY and FILTER

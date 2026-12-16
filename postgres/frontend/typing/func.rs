@@ -1037,7 +1037,11 @@ impl ParseState<'_> {
             CallKind::Window { aggregate: winagg }
         };
 
-        self.require_implementation(detail.funcid)?;
+        // Core gets a window function's code after it checks where the call is, so a missing
+        // code does not hide that check: `WHERE lag(x) OVER () = 1` fails with 42P20.
+        if kind != (CallKind::Window { aggregate: false }) {
+            self.require_implementation(detail.funcid)?;
+        }
         Ok(ResolvedCall::Function {
             funcid: detail.funcid,
             kind,

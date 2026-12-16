@@ -241,7 +241,8 @@ impl ParseState<'_> {
 }
 
 impl TyperState {
-    fn require_implementation(&self, funcid: Oid) -> Result<()> {
+    /// See [ParseState::require_implementation]. The frontend also calls it for a window function.
+    pub(crate) fn require_implementation(&self, funcid: Oid) -> Result<()> {
         if self.env.has_implementation(funcid) {
             return Ok(());
         }

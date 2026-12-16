@@ -87,6 +87,40 @@ pub trait AggregateState: Debug + Send + Sync {
 /// next item when the statement resumes. A reset or drop during a wait drops the iterator.
 pub type TableFuncRows = Box<dyn Iterator<Item = Result<IOResult<Vec<Value>>>> + Send>;
 
+/// A dialect window function, such as PostgreSQL's `rank()` (a pg_proc row with prokind `w`).
+/// Core keeps the partitions, the row order and the peers. The dialect computes the value.
+pub trait DialectWindowFunc: Debug + Send + Sync {
+    /// Creates the state for a new partition, before its first row.
+    fn start(&self) -> Box<dyn WindowState>;
+}
+
+/// The state of one window call for one partition.
+pub trait WindowState: Debug + Send + Sync {
+    /// Returns the value for the current row of `partition`. Core calls it once per row,
+    /// in the window's order.
+    fn value(
+        &mut self,
+        context: &CallContext<'_>,
+        partition: &dyn WindowPartition,
+    ) -> Result<Value>;
+}
+
+/// The rows of a partition as a window function reads them (PostgreSQL's WindowObject).
+/// Core implements it.
+pub trait WindowPartition {
+    /// The current row's position in the partition, from 0.
+    fn current_position(&self) -> i64;
+
+    fn row_count(&self) -> i64;
+
+    /// True when the rows at `first` and `second` are equal in every ORDER BY key.
+    /// All rows are peers when the window has no ORDER BY.
+    fn rows_are_peers(&self, first: i64, second: i64) -> Result<bool>;
+
+    /// Argument `index` of the call for the current row, in its type's stored form.
+    fn argument(&self, index: usize) -> &Value;
+}
+
 /// A function that returns rows, such as `generate_series(1, 3)`.
 pub trait DialectTableFunc: Debug + Send + Sync {
     /// Returns the rows of one call. The engine reads only the rows that it needs.

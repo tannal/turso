@@ -1,7 +1,7 @@
 //! PostgreSQL's errors for the statements that every dialect refuses.
 
 use crate::error::sqlstate_error;
-use turso_core::dialect::{Refusal, SelfReference};
+use turso_core::dialect::{Refusal, SelfReference, WindowCallPlace};
 use turso_core::LimboError;
 use turso_pg_catalog::errcodes::{
     ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_GROUPING_ERROR,
@@ -73,6 +73,35 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
                     None,
                 )
             }
+        }
+        Refusal::WindowCallNotAllowed { place, .. } => {
+            let message = match place {
+                WindowCallPlace::Clause(Some("JOIN/ON" | "JOIN/USING")) => {
+                    "window functions are not allowed in JOIN conditions".to_string()
+                }
+                WindowCallPlace::Clause(Some(clause)) => {
+                    format!("window functions are not allowed in {clause}")
+                }
+                // FIXME(pg-typer-hooks): core does not name each clause that binds an
+                // expression. See the aggregate refusal above.
+                WindowCallPlace::Clause(None) => {
+                    "window functions are not allowed here".to_string()
+                }
+                WindowCallPlace::WindowDefinition => {
+                    "window functions are not allowed in window definitions".to_string()
+                }
+                WindowCallPlace::WindowCallArgument => {
+                    "window function calls cannot be nested".to_string()
+                }
+                WindowCallPlace::AggregateArgument => {
+                    return sqlstate_error(
+                        ERRCODE_GROUPING_ERROR,
+                        "aggregate function calls cannot contain window function calls",
+                        None,
+                    )
+                }
+            };
+            sqlstate_error(ERRCODE_WINDOWING_ERROR, message, None)
         }
         // FIXME(pg-composite): PostgreSQL reads `t` in `SELECT t FROM t` as the whole row, and
         // `t.*` too. Core has no row value for typed dialects.

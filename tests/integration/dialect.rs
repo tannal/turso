@@ -3202,6 +3202,13 @@ mod typing {
             }
         }
 
+        fn window_func(&self, function: FunctionId) -> Result<Arc<dyn DialectWindowFunc>> {
+            Err(LimboError::NotSupported(format!(
+                "the test dialect has no implementation for window function {}",
+                function.0
+            )))
+        }
+
         fn table_func(&self, function: FunctionId) -> Result<Arc<dyn DialectTableFunc>> {
             match function {
                 SERIES => Ok(Arc::new(MockSeries {
@@ -4120,6 +4127,34 @@ mod typing {
                 format: turso_core::ast::CoercionForm::ExplicitCall,
             });
             Ok(chosen(function.id, CallKind::Scalar, function.result))
+        }
+
+        fn window_definition(&self, definition: &WindowDefinition<'_>) -> Result<()> {
+            self.log(format!(
+                "window_definition{}{}",
+                definition
+                    .name
+                    .map_or(String::new(), |(name, _)| format!(" {name}")),
+                definition
+                    .base
+                    .map_or(String::new(), |base| format!(" copies {}", base.name)),
+            ));
+            match definition.base {
+                Some(WindowBase { name, parts: None }) => {
+                    Err(type_error(format!("the test dialect has no window {name}")))
+                }
+                _ => Ok(()),
+            }
+        }
+
+        fn window_frame(
+            &mut self,
+            frame: &mut turso_core::ast::FrameClause,
+            order_by: &[&Expr],
+            _context: &dyn ColumnTypes,
+        ) -> Result<()> {
+            self.log(format!("window_frame {:?} {}", frame.mode, order_by.len()));
+            Ok(())
         }
 
         fn finish_expr(
@@ -5524,20 +5559,66 @@ fn typer_chooses_aggregates() {
     );
 }
 
-/// The statement then fails, because the engine has no typed node for a window call yet.
+/// The typer picks the window call's function, and name binding binds and types its window.
+/// The typer checks the window definition. Core does not compute the call yet, so the
+/// statement then fails.
 #[test]
 fn typer_chooses_window_calls() {
     let (dialect, _db, conn) = typing_db("typer_chooses_window_calls.db");
     let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
     check(
         "SELECT rank() OVER (ORDER BY a) FROM t",
-        &["call rank() over"],
-        Some("does not type a window function call yet"),
+        &[
+            "call rank() over",
+            "type_node Column",
+            "finish SortOrGroup",
+            "window_definition",
+        ],
+        Some("the test dialect has no implementation for window function 3101"),
     );
     check(
         "SELECT sum(a) OVER () FROM t",
-        &["type_node Column", "call sum(integer) over"],
+        &[
+            "type_node Column",
+            "call sum(integer) over",
+            "window_definition",
+        ],
         Some("does not type a window function call yet"),
+    );
+    // The window of the call copies a named window, whose keys are bound
+    // and typed one time. The typer types the offset of a frame.
+    check(
+        "SELECT sum(a) OVER (w ROWS 1 PRECEDING) FROM t WINDOW w AS (PARTITION BY b ORDER BY a)",
+        &[
+            "window_definition w",
+            "type_node Column",
+            "call sum(integer) over",
+            "type_node Column",
+            "finish SortOrGroup",
+            "type_node Column",
+            "finish SortOrGroup",
+            "window_definition copies w",
+            "type_node Literal",
+            "window_frame Rows 1",
+        ],
+        Some("does not type a window function call yet"),
+    );
+    // The typer refuses a window that does not exist.
+    check(
+        "SELECT sum(a) OVER w FROM t",
+        &[
+            "type_node Column",
+            "call sum(integer) over",
+            "window_definition copies w",
+        ],
+        Some("the test dialect has no window w"),
+    );
+    // A clause that computes no window call refuses the call before the
+    // window is bound.
+    check(
+        "SELECT a FROM t WHERE rank() OVER (ORDER BY a) = 1",
+        &["type_node Column", "call rank() over"],
+        Some("misuse of window function rank()"),
     );
 }
 

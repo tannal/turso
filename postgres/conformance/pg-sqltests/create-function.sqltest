@@ -4978,7 +4978,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    function row_number\(\) is not supported
+    an aggregate, window or set-returning call in the body of an SQL function is not supported
 }
 
 @compat-gap "syntax:create-function"

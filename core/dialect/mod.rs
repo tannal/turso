@@ -45,15 +45,16 @@ pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
 pub use funcs::{
     AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
     DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
-    DialectOrdering, DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, ScalarRequest,
-    TableFuncRows,
+    DialectOrdering, DialectScalarFunc, DialectTableFunc, DialectWindowFunc, IoCoercion, NodeOp,
+    ScalarRequest, TableFuncRows, WindowPartition, WindowState,
 };
-pub use refusal::Refusal;
+pub use refusal::{Refusal, WindowCallPlace};
 pub use typer::{
     AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallTarget, DeclaredType,
     DialectTyper, DomainCheck, DomainConstraints, ExprClauseKind, FunctionProperties,
     FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch, OperatorFamily,
     ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy, UnifyKind,
+    WindowBase, WindowBaseParts, WindowDefinition,
 };
 
 use crate::ast::{self, Cmd, CreateTableBody, Privilege, QualifiedName, Stmt};

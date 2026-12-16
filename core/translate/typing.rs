@@ -74,6 +74,17 @@ impl TyperHandle {
         }
     }
 
+    /// Calls [StatementTypingState::window_definition]. Without a typer, SQLite's rules apply.
+    pub(super) fn window_definition(
+        &self,
+        definition: &crate::dialect::WindowDefinition<'_>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => typing.window_definition(definition),
+            None => Ok(()),
+        }
+    }
+
     /// Calls [StatementTypingState::finish_expr].
     pub(crate) fn finish(
         &self,
@@ -539,6 +550,32 @@ impl StatementTypingState {
         self.typer
             .borrow_mut()
             .resolve_call(call, &self.bound_names(tables))
+    }
+
+    /// Calls [StatementTyper::window_definition].
+    pub(super) fn window_definition(
+        &self,
+        definition: &crate::dialect::WindowDefinition<'_>,
+    ) -> Result<()> {
+        self.typer.borrow().window_definition(definition)
+    }
+
+    /// Calls [StatementTyper::window_frame], then asserts that the offsets are typed.
+    pub(super) fn window_frame(
+        &self,
+        frame: &mut ast::FrameClause,
+        order_by: &[&Expr],
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        self.typer
+            .borrow_mut()
+            .window_frame(frame, order_by, &self.bound_names(tables))?;
+        for bound in std::iter::once(&frame.start).chain(frame.end.as_ref()) {
+            if let ast::FrameBound::Preceding(offset) | ast::FrameBound::Following(offset) = bound {
+                assert_typed(offset);
+            }
+        }
+        Ok(())
     }
 
     /// Calls [StatementTyper::finish_expr], then asserts that only typed nodes are left.

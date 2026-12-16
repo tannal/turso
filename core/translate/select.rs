@@ -1687,6 +1687,37 @@ fn bind_window_clause(
                 )
             })
             .collect();
+        // The typer checks the definition first. It rejects what SQLite's rules below read in
+        // another way: `WINDOW w AS (), w AS ()`, and a base that no earlier entry defines.
+        let base_name = window_def
+            .window
+            .base
+            .as_ref()
+            .map(|base| normalize_ident(resolver.schema().ident_rules(), base.as_str()));
+        resolver
+            .typing
+            .window_definition(&crate::dialect::WindowDefinition {
+                name: Some((&name, named_windows.iter().any(|def| def.name == name))),
+                base: base_name
+                    .as_deref()
+                    .map(|base_name| crate::dialect::WindowBase {
+                        name: base_name,
+                        parts: named_windows
+                            .iter()
+                            .rfind(|def| def.name == base_name)
+                            .map(|def| crate::dialect::WindowBaseParts {
+                                order_by: def
+                                    .bound
+                                    .as_ref()
+                                    .is_some_and(|bound| !bound.order_by.is_empty()),
+                                frame: def.user_frame_clause.is_some(),
+                            }),
+                    }),
+                is_name: false,
+                partition_by: !partition_by.is_empty(),
+                order_by: !order_by.is_empty(),
+                frame: window_def.window.frame_clause.is_some(),
+            })?;
         // Chain a `w2 AS (w1 ORDER BY ...)` definition to its base
         // (sqlite3WindowChain, window.c:1276). SQLite's grammar
         // only chains within the WINDOW clause, so:

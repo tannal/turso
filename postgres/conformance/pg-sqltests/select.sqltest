@@ -250,16 +250,11 @@ test generate-series-rejects-aggregate-argument {
 expect error {
 }
 
-@compat-gap "syntax:window-function"
 test generate-series-rejects-window-function-argument {
     SELECT * FROM generate_series(1, 3, rank() OVER ()) AS g(n);
 }
 @sqlstate 42P20
 expect error {
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function rank\(\) is not supported
 }
 
 test select-null-renders-empty {
@@ -2708,10 +2703,6 @@ test window-range-offset-over-date-is-an-error {
 expect error {
     RANGE with offset PRECEDING/FOLLOWING is not supported for column type date
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
-}
 
 test window-range-decimal-offset-over-bigint-is-an-error {
     CREATE TABLE range_bigints(b bigint);
@@ -2720,10 +2711,6 @@ test window-range-decimal-offset-over-bigint-is-an-error {
 @sqlstate 0A000
 expect error {
     RANGE with offset PRECEDING/FOLLOWING is not supported for column type bigint and offset type numeric
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 @compat-gap "syntax:window-function"
