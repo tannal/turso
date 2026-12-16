@@ -1133,7 +1133,6 @@ expect {
     2|42
 }
 
-@compat-gap "syntax:window-function"
 test window-function-argument-for-a-parameter-that-the-body-reads-twice {
     CREATE FUNCTION double(x bigint) RETURNS bigint LANGUAGE sql AS 'SELECT x + x';
     CREATE TABLE t (v int);
@@ -1144,10 +1143,6 @@ expect {
     1|2
     2|4
     19|6
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
 }
 
 # A STABLE function, like now(), gives one value for a statement.
@@ -2321,7 +2316,6 @@ expect {
     public.f(name)
 }
 
-@compat-gap "syntax:window-function"
 test the-types-choose-the-function-inside-an-aggregate-and-a-window-call {
     CREATE SCHEMA s;
     CREATE TABLE t (i integer, x text);
@@ -2344,10 +2338,6 @@ expect {
     1|2
     public.f 2
     public.f 1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
 }
 
 test the-types-choose-the-function-in-insert-update-and-delete {

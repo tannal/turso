@@ -1016,18 +1016,11 @@ fn named_window_row_number() {
           INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'c');\n\
           SELECT name, ROW_NUMBER() OVER w FROM items WINDOW w AS (ORDER BY id);\n",
     );
-    assert_window_refused(&output);
-}
-
-/// FIXME(pg-window): tursopg rejects window functions such as row_number(). PostgreSQL 18.7
-/// runs the query and returns the row numbers 1, 2 and 3.
-fn assert_window_refused(output: &Output) {
-    assert_eq!(output.status.code(), Some(1));
-    let out = stdout(output);
-    assert!(
-        out.contains("function row_number() is not supported"),
-        "expected the refusal of a window function call, got: {out}"
-    );
+    assert_eq!(output.status.code(), Some(0));
+    let out = stdout(&output);
+    assert!(out.contains("1"), "expected row_number 1, got: {out}");
+    assert!(out.contains("2"), "expected row_number 2, got: {out}");
+    assert!(out.contains("3"), "expected row_number 3, got: {out}");
 }
 
 #[test]

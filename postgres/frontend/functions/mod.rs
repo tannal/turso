@@ -92,7 +92,9 @@ use turso_core::dialect::{CallContext, SequenceFunction, TableFuncRows};
 use turso_core::{ast, Connection, Register, Result, Value};
 use turso_pg_catalog::{Oid, PgProc};
 
-pub(crate) use call::{oid_function_call, Call, Internal, ResultColumn, Site, INVALID_OID};
+pub(crate) use call::{
+    oid_function_call, Call, Internal, ResultColumn, Site, WindowObject, INVALID_OID,
+};
 pub(crate) use session::{
     CatalogLookup, EnumLabel, EnumType, FixedSession, ProcDescription, Session,
 };

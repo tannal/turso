@@ -3,6 +3,7 @@
 use std::any::Any;
 use std::cell::{RefCell, RefMut};
 
+use turso_core::dialect::WindowPartition;
 use turso_core::{Register, Result, Value};
 use turso_pg_catalog::{Oid, PgProc};
 
@@ -67,6 +68,59 @@ pub(crate) struct ResultColumn {
 /// transition function has made it.
 pub(crate) type Internal = Option<Box<dyn Any + Send>>;
 
+/// PostgreSQL's `WindowObject`: what a window function reads of its window.
+/// The methods are named after the `WinGet` functions. There is no `WinSetMarkPosition`: it
+/// only lets PostgreSQL free rows before the mark, and core keeps the whole partition.
+#[derive(Clone, Copy)]
+pub(crate) struct WindowObject<'a> {
+    partition: &'a dyn WindowPartition,
+    local_memory: &'a RefCell<Internal>,
+}
+
+impl<'a> WindowObject<'a> {
+    /// `local_memory` is None before the function's first call in the partition.
+    pub(crate) fn new(
+        partition: &'a dyn WindowPartition,
+        local_memory: &'a RefCell<Internal>,
+    ) -> Self {
+        Self {
+            partition,
+            local_memory,
+        }
+    }
+
+    /// `WinGetPartitionLocalMemory`: what the function keeps between its calls in a partition.
+    /// The first call gets `T::default()`, as the C function gets zeroed memory.
+    pub(super) fn partition_local_memory<T: Any + Send + Default>(&self) -> RefMut<'a, T> {
+        RefMut::map(self.local_memory.borrow_mut(), |memory| {
+            memory
+                .get_or_insert_with(|| Box::new(T::default()))
+                .downcast_mut::<T>()
+                .expect("the memory has the type of its window function")
+        })
+    }
+
+    /// `WinGetCurrentPosition`: the current row's position in its partition, from 0.
+    pub(super) fn current_position(&self) -> i64 {
+        self.partition.current_position()
+    }
+
+    /// `WinGetPartitionRowCount`.
+    pub(super) fn partition_row_count(&self) -> i64 {
+        self.partition.row_count()
+    }
+
+    /// `WinRowsArePeers`: true when the two rows are equal in every ORDER BY key.
+    pub(super) fn rows_are_peers(&self, pos1: i64, pos2: i64) -> bool {
+        self.partition.rows_are_peers(pos1, pos2)
+    }
+
+    /// `WinGetFuncArgCurrent`: argument `argno` for the current row.
+    pub(super) fn func_arg_current(&self, argno: usize) -> &'a Value {
+        self.partition.argument(argno)
+    }
+}
+
 /// The arguments of one call and what the call can see around it.
 ///
 /// The accessors have the names of PostgreSQL's `PG_GETARG_` macros, and the
@@ -86,6 +140,7 @@ pub(crate) struct Call<'a> {
     args: Args<'a>,
     internal: Option<&'a RefCell<Internal>>,
     expected_desc: Option<&'a [ResultColumn]>,
+    window: Option<WindowObject<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +158,7 @@ impl<'a> Call<'a> {
             args: Args::Values(args),
             internal: None,
             expected_desc: None,
+            window: None,
         }
     }
 
@@ -118,6 +174,7 @@ impl<'a> Call<'a> {
             args: Args::Registers(args),
             internal: None,
             expected_desc: None,
+            window: None,
         }
     }
 
@@ -128,6 +185,18 @@ impl<'a> Call<'a> {
     pub(crate) fn in_aggregate(mut self, state: &'a RefCell<Internal>) -> Self {
         self.internal = Some(state);
         self
+    }
+
+    /// Makes this a window function call. The function reads its arguments from `window`, so
+    /// the call has none.
+    pub(crate) fn in_window(mut self, window: WindowObject<'a>) -> Self {
+        self.window = Some(window);
+        self
+    }
+
+    /// `PG_WINDOW_OBJECT`. Panics when the call is not a window function call.
+    pub(super) fn window_object(&self) -> WindowObject<'a> {
+        self.window.expect("a window calls a window function")
     }
 
     /// Makes the call a call in FROM that expects rows with the columns

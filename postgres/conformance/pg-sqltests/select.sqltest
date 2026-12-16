@@ -1297,17 +1297,12 @@ expect {
 }
 
 @setup array_items
-@compat-gap "syntax:window-function"
 test array-subquery-window-results-in-query-order {
     SELECT ARRAY(SELECT row_number() OVER (ORDER BY v) FROM array_items
                  WHERE v IN (2, 17) ORDER BY v DESC);
 }
 expect {
     {2,1}
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
 }
 
 @setup array_items
@@ -1756,7 +1751,6 @@ expect {
 }
 
 @setup null_order
-@compat-gap "syntax:window-function"
 test window-order-by-puts-nulls-last {
     SELECT coalesce(x::text, 'N'), row_number() OVER (ORDER BY x) FROM v ORDER BY 2;
 }
@@ -1764,10 +1758,6 @@ expect {
     1|1
     2|2
     N|3
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
 }
 
 @setup null_order

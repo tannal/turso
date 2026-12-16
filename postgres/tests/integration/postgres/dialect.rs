@@ -2904,13 +2904,12 @@ fn test_postgres_window_order_by_nulls_first_last(db: TempDatabase) {
 
     // ROW_NUMBER() OVER (ORDER BY v NULLS LAST) ranks NULL last within the
     // window's own ordering, independent of the query's outer ORDER BY.
-    // PostgreSQL 18.7: 1|2, 2|3, 3|1. tursopg refuses the window call.
     assert_eq!(
-        sqlstate_of(
+        rows_of(
             &conn,
             "SELECT id, ROW_NUMBER() OVER (ORDER BY v NULLS LAST) FROM t ORDER BY id"
         ),
-        "0A000"
+        ["1|2", "2|3", "3|1"]
     );
 }
 

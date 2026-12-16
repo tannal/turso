@@ -13,7 +13,7 @@ Turso supports the SQLite window function feature set: aggregate functions used 
 </Info>
 
 <Info>
-Through the PostgreSQL frontend, a window call follows PostgreSQL's rules. An aggregate function with `OVER` works with `PARTITION BY`, `ORDER BY`, named windows, `FILTER`, and a frame that starts at `UNBOUNDED PRECEDING` and ends at `CURRENT ROW` or `UNBOUNDED FOLLOWING`. The dedicated window functions, a frame with an offset (`<expression> PRECEDING` or `<expression> FOLLOWING`), a frame that starts at `CURRENT ROW`, and `EXCLUDE` fail with SQLSTATE 0A000. `RANGE` with an offset is checked as in PostgreSQL before that: it needs one `ORDER BY` value whose type has an `in_range` function for the type of the offset, so an offset over a `date` value must be an `interval`.
+Through the PostgreSQL frontend, a window call follows PostgreSQL's rules. The ranking functions `row_number()`, `rank()`, `dense_rank()`, `percent_rank()`, `cume_dist()`, and `ntile()` work. An aggregate function with `OVER` works with `PARTITION BY`, `ORDER BY`, named windows, `FILTER`, and a frame that starts at `UNBOUNDED PRECEDING` and ends at `CURRENT ROW` or `UNBOUNDED FOLLOWING`. These fail with SQLSTATE 0A000: `lag()`, `lead()`, `first_value()`, `last_value()`, and `nth_value()`, a frame with an offset (`<expression> PRECEDING` or `<expression> FOLLOWING`), and for an aggregate function a frame that starts at `CURRENT ROW` and `EXCLUDE`. `RANGE` with an offset is checked as in PostgreSQL before that: it needs one `ORDER BY` value whose type has an `in_range` function for the type of the offset, so an offset over a `date` value must be an `interval`.
 </Info>
 
 ## Syntax

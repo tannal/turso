@@ -24,12 +24,14 @@ use crate::functions::lsyscache::{
 use crate::functions::session::{CatalogLookup, Session, SessionState};
 use crate::functions::{
     datum, Call, Internal, PgFunction, PgRowFunction, PgSetFunction, PortFn, ResultColumn, Site,
+    WindowObject,
 };
 use crate::namespace::acl::UsageCheck;
 use crate::typing::{Oid, TyperState};
 use turso_core::dialect::{
     AggregateState, CallContext, CallSite, DialectAggFunc, DialectArrayOps, DialectCompareFunc,
     DialectScalarFunc, DialectTableFunc, DialectWindowFunc, IoCoercion, NodeOp, TableFuncRows,
+    WindowPartition, WindowState,
 };
 use turso_core::{ast, Connection, IOResult, LimboError, Register, Result, Value, ValueRef};
 use turso_pg_catalog::{PgAggregate, PgProc, PgType};
@@ -166,9 +168,13 @@ pub(crate) fn code_of(catalog: &PgCatalog, function: Oid) -> Result<Code> {
     };
     match row.prokind {
         'a' => aggregate_code_of(row),
-        // FIXME(pg-window): a window function needs the executor's window object. Core has
-        // none for dialect functions.
-        'w' => Err(not_supported_function(row)),
+        // FIXME(pg-window): the window object gives a function its position, the peers and the
+        // current row's arguments. lag, lead, first_value, last_value and nth_value also read
+        // other rows or the frame, so they have no port.
+        'w' => match crate::functions::port(function) {
+            Some(port @ PortFn::Scalar(_)) => Ok(Code::Port(row, port)),
+            _ => Err(not_supported_function(row)),
+        },
         _ => {
             let returns_record = row.prorettype == crate::functions::lsyscache::RECORDOID;
             // Core runs a set-returning function in FROM, and name binding refuses it elsewhere.
@@ -612,9 +618,72 @@ pub(crate) fn window_func(
     typer: &PgTyper,
     function: ast::FunctionId,
 ) -> Result<Arc<dyn DialectWindowFunc>> {
-    // No window function has an implementation yet.
     typer.typer().require_implementation(function.0)?;
-    unreachable!("no window function has an implementation")
+    let row = PgProc::by_oid(function.0)
+        .expect("a window function that has an implementation has a pg_proc row");
+    let port = crate::functions::implementation(function.0)
+        .expect("a window function that has an implementation has a port");
+    Ok(Arc::new(PgWindowCode { row, port }))
+}
+
+/// A PostgreSQL window function that has a port, such as `rank()`.
+struct PgWindowCode {
+    row: &'static PgProc,
+    port: PgFunction,
+}
+
+impl std::fmt::Debug for PgWindowCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgWindowCode")
+            .field("function", &self.row.proname)
+            .finish()
+    }
+}
+
+impl DialectWindowFunc for PgWindowCode {
+    fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn WindowState>> {
+        Ok(Box::new(PgWindowState {
+            row: self.row,
+            port: self.port,
+            site: site_of(context.site),
+            local_memory: Mutex::new(None),
+        }))
+    }
+}
+
+/// The state of one window call in one partition (PostgreSQL's WindowObjectData).
+struct PgWindowState {
+    row: &'static PgProc,
+    port: PgFunction,
+    site: Site,
+    /// What the function keeps between its calls in the partition (WinGetPartitionLocalMemory).
+    /// A Mutex only because core requires a WindowState to be `Sync`. One thread uses it.
+    local_memory: Mutex<Internal>,
+}
+
+impl std::fmt::Debug for PgWindowState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgWindowState")
+            .field("function", &self.row.proname)
+            .finish()
+    }
+}
+
+impl WindowState for PgWindowState {
+    /// Port of `eval_windowfunction` (nodeWindowAgg.c). A strict function is called for a NULL
+    /// argument too, because it reads its arguments from the window object: `ntile(NULL)`.
+    fn value(
+        &mut self,
+        context: &CallContext<'_>,
+        partition: &dyn WindowPartition,
+    ) -> Result<Value> {
+        let session = ConnectionSession::of_call(context)?;
+        let local_memory = RefCell::new(self.local_memory.get_mut().unwrap().take());
+        let window = WindowObject::new(partition, &local_memory);
+        let result = (self.port)(&Call::new(&self.site, &session, &[]).in_window(window));
+        *self.local_memory.get_mut().unwrap() = local_memory.into_inner();
+        result
+    }
 }
 
 /// Runs one aggregate call, as nodeAgg.c does. Core applies DISTINCT, ORDER BY and FILTER
