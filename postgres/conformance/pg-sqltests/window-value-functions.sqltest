@@ -392,7 +392,6 @@ expect error {
 }
 
 @setup rows
-@compat-gap "syntax:window-function"
 test window-value-function-with-a-frame-offset {
     SELECT a, b, first_value(a) OVER (ORDER BY a, b ROWS 1 PRECEDING) FROM wv ORDER BY a, b;
 }
@@ -406,13 +405,8 @@ expect {
     9|9|5
     |9|9
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a window frame with an offset is not supported
-}
 
 @setup rows
-@compat-gap "syntax:window-function"
 test window-value-function-with-a-frame-that-starts-at-the-current-row {
     SELECT a, b, last_value(a) OVER (ORDER BY a, b ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM wv ORDER BY a, b;
 }
@@ -426,13 +420,8 @@ expect {
     9|9|
     |9|
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a window frame that does not start at UNBOUNDED PRECEDING is not supported
-}
 
 @setup rows
-@compat-gap "syntax:window-function"
 test window-value-function-with-exclude {
     SELECT a, b, first_value(a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM wv ORDER BY a, b;
 }
@@ -445,10 +434,6 @@ expect {
     5|8|1
     9|9|1
     |9|1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a window frame with EXCLUDE is not supported
 }
 
 @setup rows

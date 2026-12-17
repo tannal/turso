@@ -2664,7 +2664,6 @@ expect @tursopg error {
     a key that the engine cannot compare as the dialect does
 }
 
-@compat-gap "syntax:RANGE offset over numeric"
 test window-range-offset-over-bigint-and-numeric {
     CREATE TABLE range_offsets(b bigint, n numeric(10, 2));
     INSERT INTO range_offsets VALUES (1, 1), (2, 2.5), (4, 4);
@@ -2679,10 +2678,6 @@ expect {
     1.00|2
     2.50|2
     4.00|1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a window frame with an offset is not supported
 }
 
 test window-range-offset-over-date-is-an-error {
@@ -2703,7 +2698,6 @@ expect error {
     RANGE with offset PRECEDING/FOLLOWING is not supported for column type bigint and offset type numeric
 }
 
-@compat-gap "syntax:window-function"
 test window-range-string-and-bigint-offsets {
     CREATE TABLE range_strings(b bigint, i int4);
     INSERT INTO range_strings VALUES (1, 1), (2, 2), (4, 4);
@@ -2718,10 +2712,6 @@ expect {
     1|1
     2|2
     4|1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a window frame with an offset is not supported
 }
 
 # A text compared with a time or timestamp takes the column's type first:

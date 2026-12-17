@@ -1864,13 +1864,7 @@ fn test_postgres_window_avg_partition(db: TempDatabase) {
 
 // PostgreSQL rejects `1e308::float8 * 10` as an overflow, so the rows are
 // written with 'Infinity'::float8. A frame with both positive and negative
-// infinity produces NaN.
-//
-// tursopg refuses a frame of an aggregate whose head moves with 0A000
-// (FIXME(pg-moving-aggregate) and FIXME(pg-window) in name binding). The
-// test keeps each statement and the answer of PostgreSQL 18.7, so that it
-// fails when such frames are built: then assert the answer in place of the
-// refusal.
+// infinity produces NaN. The casts give the text of each float8 value.
 #[turso_macros::test(mvcc)]
 fn test_postgres_window_sum_avg_are_finite_after_infinite_values_leave_frame(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -1881,24 +1875,37 @@ fn test_postgres_window_sum_avg_are_finite_after_infinite_values_leave_frame(db:
     )
     .unwrap();
 
-    // PostgreSQL 18.7: 1|Infinity, 2|1, 3|2, 4|4, 5|-Infinity, 6|Infinity, 7|8.
     assert_eq!(
-        sqlstate_of(
+        rows_of(
             &conn,
-            "SELECT n, avg(x) OVER (ORDER BY n ROWS BETWEEN CURRENT ROW AND CURRENT ROW) \
+            "SELECT n, (avg(x) OVER (ORDER BY n ROWS BETWEEN CURRENT ROW AND CURRENT ROW))::text \
              FROM t ORDER BY n",
         ),
-        "0A000"
+        [
+            "1|Infinity",
+            "2|1",
+            "3|2",
+            "4|4",
+            "5|-Infinity",
+            "6|Infinity",
+            "7|8"
+        ]
     );
-    // PostgreSQL 18.7: 1|Infinity|Infinity, 2|Infinity|Infinity, 3|3|1.5, 4|6|3,
-    // 5|-Infinity|-Infinity, 6|NaN|NaN, 7|Infinity|Infinity.
     assert_eq!(
-        sqlstate_of(
+        rows_of(
             &conn,
-            "SELECT n, sum(x) OVER w, avg(x) OVER w FROM t \
+            "SELECT n, (sum(x) OVER w)::text, (avg(x) OVER w)::text FROM t \
              WINDOW w AS (ORDER BY n ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY n",
         ),
-        "0A000"
+        [
+            "1|Infinity|Infinity",
+            "2|Infinity|Infinity",
+            "3|3|1.5",
+            "4|6|3",
+            "5|-Infinity|-Infinity",
+            "6|NaN|NaN",
+            "7|Infinity|Infinity"
+        ]
     );
 }
 

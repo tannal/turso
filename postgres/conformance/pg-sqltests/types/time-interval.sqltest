@@ -378,7 +378,6 @@ expect {
     3|1 day -01:00:00
 }
 
-@compat-gap "function:avg"
 @setup tv
 test avg-of-interval-window {
     SELECT id, avg(i) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)::text FROM t ORDER BY id;
@@ -387,10 +386,6 @@ expect {
     1|1 day 02:00:00
     2|11:30:00
     3|-03:00:00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a window frame with an offset is not supported
 }
 
 @setup tv

@@ -233,6 +233,26 @@ pub enum NodeOp {
     },
     /// Checks a LIMIT or OFFSET value. Returns a non-negative count, or NULL for no limit.
     LimitOffsetCheck { clause: &'static str },
+    /// Checks a window frame offset, as PostgreSQL's calculate_frame_offsets does. Runs once
+    /// per query, also for NULL. Returns a non-negative row or group count for ROWS and GROUPS,
+    /// and the offset for [NodeOp::RangeBound] for RANGE.
+    /// Example: `ROWS -1 PRECEDING` fails with 22013 in PostgreSQL.
+    FrameOffset {
+        mode: ast::FrameMode,
+        bound: FrameBoundPosition,
+    },
+    /// Tests a row against a RANGE frame bound with an offset, with the key type's in_range
+    /// function. Arguments: the row's ORDER BY value (type `key`), the current row's ORDER BY
+    /// value, and the offset (type `offset`). Returns true when the row is inside the bound.
+    /// Example: `RANGE BETWEEN 2 PRECEDING AND CURRENT ROW` over an int key.
+    RangeBound {
+        bound: FrameBoundPosition,
+        preceding: bool,
+        order: ast::SortOrder,
+        nulls: Option<ast::NullsOrder>,
+        key: ast::TypeId,
+        offset: ast::TypeId,
+    },
     /// [ast::Typed::Relabel] to `ty`. See [super::DialectTyper::relabel_changes_stored_form].
     Relabel { ty: ast::TypeId },
     /// Fails when the value of an [ast::Typed::CoerceToDomain] is NULL.
@@ -373,6 +393,13 @@ impl PartialEq for DialectAggregateState {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self.0.as_ref(), other.0.as_ref())
     }
+}
+
+/// Which bound of a window frame an offset belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameBoundPosition {
+    Start,
+    End,
 }
 
 /// One dialect window call, as its window's plan and instructions store it.

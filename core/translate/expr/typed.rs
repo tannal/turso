@@ -5,7 +5,9 @@
 //! `NOT` on booleans.
 
 use super::*;
-use crate::dialect::{CallSite, DialectArray, DialectCall, NodeOp, ScalarRequest};
+use crate::dialect::{
+    CallSite, DialectArray, DialectCall, FrameBoundPosition, NodeOp, ScalarRequest,
+};
 
 /// Panics when `expr` is a node that the typer must replace, because only SQLite has code for it.
 pub(crate) fn assert_no_untyped_nodes(expr: &ast::Expr) {
@@ -810,6 +812,71 @@ pub(crate) fn translate_row_count(
         target_register,
         resolver,
     )
+}
+
+/// Emits a window frame offset into `target_register`, through the dialect's check.
+/// Example: PostgreSQL fails `ROWS -1 PRECEDING` there with 22013.
+pub(crate) fn translate_frame_offset(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    offset: &ast::Expr,
+    mode: ast::FrameMode,
+    bound: FrameBoundPosition,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    translate_node_call(
+        program,
+        referenced_tables,
+        NodeOp::FrameOffset { mode, bound },
+        std::iter::once(offset),
+        value_type(offset, referenced_tables, resolver)?,
+        target_register,
+        resolver,
+    )
+}
+
+/// Emits the test of a row against a RANGE frame bound with an offset ([NodeOp::RangeBound])
+/// into `target_register`. The three registers from `start_reg` hold the row's ORDER BY value,
+/// the current row's ORDER BY value, and the offset.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn translate_range_bound(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    bound: FrameBoundPosition,
+    preceding: bool,
+    (key, order, nulls): (&ast::Expr, ast::SortOrder, Option<ast::NullsOrder>),
+    offset: &ast::Expr,
+    start_reg: usize,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let typer = resolver.catalog.typer();
+    let key = value_type(key, referenced_tables, resolver)?;
+    let offset = value_type(offset, referenced_tables, resolver)?;
+    let call = Arc::new(DialectCall {
+        site: CallSite {
+            function: None,
+            arguments: vec![key, key, offset],
+            result: ast::ValueType {
+                ty: ast::DialectType::plain(typer.boolean_type()),
+                collation: ast::CollationId::NONE,
+            },
+            input_collation: key.collation,
+        },
+        func: typer.scalar_func(ScalarRequest::Node(NodeOp::RangeBound {
+            bound,
+            preceding,
+            order,
+            nulls,
+            key: key.ty.id,
+            offset: offset.ty.id,
+        }))?,
+        // The dialect decides where a NULL ORDER BY value goes.
+        strict: false,
+    });
+    emit_call(program, call, start_reg, target_register);
+    Ok(())
 }
 
 /// Emits a call of the dialect's function for `node`, an operation such as `ARRAY[1, 2]`.

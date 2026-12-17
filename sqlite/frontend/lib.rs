@@ -394,6 +394,10 @@ impl Dialect for SqliteDialect {
         turso_core::dialect::LimitOffsetEvaluation::MustBeInteger
     }
 
+    fn frame_offset_evaluation(&self) -> turso_core::dialect::FrameOffsetEvaluation {
+        turso_core::dialect::FrameOffsetEvaluation::EachPartition
+    }
+
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
         false
     }

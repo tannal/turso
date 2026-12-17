@@ -778,6 +778,10 @@ impl Dialect for PostgresDialect {
         turso_core::dialect::LimitOffsetEvaluation::ByDialect
     }
 
+    fn frame_offset_evaluation(&self) -> turso_core::dialect::FrameOffsetEvaluation {
+        turso_core::dialect::FrameOffsetEvaluation::ByDialect
+    }
+
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
         true
     }

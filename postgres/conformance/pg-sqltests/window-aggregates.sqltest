@@ -321,7 +321,6 @@ expect error {
 }
 
 @setup rows
-@compat-gap "syntax:window-function"
 test window-frame-that-starts-at-the-current-row {
     SELECT b, sum(b) OVER (ORDER BY b ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM wa ORDER BY b;
 }
@@ -331,13 +330,8 @@ expect {
     3|3
     |
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a window frame that does not start at UNBOUNDED PRECEDING is not supported
-}
 
 @setup rows
-@compat-gap "syntax:window-function"
 test window-frame-with-exclude {
     SELECT b, sum(b) OVER (ORDER BY b ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)
     FROM wa ORDER BY b;
@@ -347,8 +341,4 @@ expect {
     2|1
     3|3
     |6
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a window frame with EXCLUDE is not supported
 }

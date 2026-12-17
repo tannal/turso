@@ -16,7 +16,7 @@ use crate::functions::lsyscache::{
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::CoercionContext;
-use crate::typing::typer::{ParseState, StatementTyperState};
+use crate::typing::typer::{ParseState, StatementTyperState, TyperState};
 use turso_core::Result;
 
 impl StatementTyperState {
@@ -84,14 +84,13 @@ impl StatementTyperState {
         Ok(())
     }
 
-    /// The checks of `transformWindowDefinitions` on the frame of a window
-    /// whose ORDER BY keys are `order_by`, and `transformFrameOffset` for
-    /// each offset of the frame.
-    // FIXME(pg-window): transformFrameOffset refuses an offset that reads a
-    // column of the query (checkExprIsVarFree, 42P10). The typing context
-    // does not say which query a column belongs to. The engine refuses each
-    // frame with an offset, so no such offset runs. The engine must make
-    // this check when it computes a frame with an offset.
+    /// Checks a frame against the window's ORDER BY keys and casts each offset, as
+    /// `transformWindowDefinitions` and `transformFrameOffset` do.
+    /// Example: `GROUPS 1 PRECEDING` without ORDER BY fails with 42P20.
+    // FIXME(pg-window): PostgreSQL rejects an offset that reads a column (42P10) right after it
+    // casts that offset. The typer cannot tell this query's column from an outer one, so core
+    // checks later (`check_row_count_column`). With `ROWS BETWEEN a PRECEDING AND true
+    // FOLLOWING`, PostgreSQL reports the column and tursopg the boolean.
     pub(crate) fn window_frame(
         &mut self,
         frame: &mut FrameClause,
@@ -113,7 +112,7 @@ impl StatementTyperState {
                 )
                 .into());
             };
-            range_family = Some(parse.ordering_family_of_key(key)?);
+            range_family = Some(parse.ordering_family_of_type(parse.expr_type(key)?)?);
         }
         if frame.mode == FrameMode::Groups && order_by.is_empty() {
             return Err(Report::new(
@@ -133,14 +132,26 @@ impl StatementTyperState {
     }
 }
 
-impl ParseState<'_> {
-    /// The operator family and the input type of the ordering operator of
-    /// the ORDER BY key `key` (`get_ordering_op_properties` on the sort
-    /// operator of the key). The `<` and the `>` operator of a type are in
-    /// one family with one input type, so the direction of the key does not
-    /// change the answer.
-    fn ordering_family_of_key(&self, key: &Expr) -> Result<(Oid, Oid)> {
-        let restype = self.expr_type(key)?;
+impl TyperState {
+    /// Returns the in_range function for an ORDER BY key of type `key` and an offset of type
+    /// `offset` (WindowClause.startInRangeFunc). `transform_frame_offset` picked it when it cast
+    /// the offset. Example: `in_range(date, date, interval, bool, bool)` for a date key.
+    pub(crate) fn in_range_function(&self, key: Oid, offset: Oid) -> Result<Oid> {
+        let (rangeopfamily, rangeopcintype) = self.ordering_family_of_type(key)?;
+        self.catalog
+            .amproc(rangeopfamily, rangeopcintype, offset, BTINRANGE_PROC)
+            .ok_or_else(|| {
+                Report::internal(format!(
+                    "no in_range function of family {rangeopfamily} for types {rangeopcintype} and {offset}"
+                ))
+                .into()
+            })
+    }
+
+    /// Returns the btree operator family and input type of the `<` operator of `restype`
+    /// (`get_ordering_op_properties`). `<` and `>` are in the same family, so ASC or DESC does
+    /// not matter.
+    fn ordering_family_of_type(&self, restype: Oid) -> Result<(Oid, Oid)> {
         let sortop = self
             .get_sort_group_operators(restype, true, false, false)?
             .lt_opr;
@@ -165,7 +176,9 @@ impl ParseState<'_> {
                 .into()
             })
     }
+}
 
+impl ParseState<'_> {
     /// Port of `transformFrameOffset`: casts a typed frame offset. `range_family` is the RANGE
     /// key's operator family and input type.
     fn transform_frame_offset(

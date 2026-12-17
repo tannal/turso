@@ -378,6 +378,10 @@ impl Dialect for DialectThatCannotParse {
         crate::dialect::LimitOffsetEvaluation::MustBeInteger
     }
 
+    fn frame_offset_evaluation(&self) -> crate::dialect::FrameOffsetEvaluation {
+        crate::dialect::FrameOffsetEvaluation::EachPartition
+    }
+
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
         false
     }

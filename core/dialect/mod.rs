@@ -46,8 +46,9 @@ pub use funcs::{
     AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
     DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
     DialectOrdering, DialectScalarFunc, DialectTableFunc, DialectWindowCall, DialectWindowFrame,
-    DialectWindowFunc, DialectWindowPartition, FrameWindowFunc, IoCoercion, NodeOp,
-    PartitionWindowFunc, ScalarRequest, TableFuncRows, WindowFrame, WindowPartition, WindowState,
+    DialectWindowFunc, DialectWindowPartition, FrameBoundPosition, FrameWindowFunc, IoCoercion,
+    NodeOp, PartitionWindowFunc, ScalarRequest, TableFuncRows, WindowFrame, WindowPartition,
+    WindowState,
 };
 pub use refusal::{Refusal, WindowCallPlace};
 pub use typer::{
@@ -674,6 +675,12 @@ pub trait Dialect: Send + Sync + 'static {
     /// How LIMIT and OFFSET values are computed and checked.
     fn limit_offset_evaluation(&self) -> LimitOffsetEvaluation;
 
+    /// How window frame offsets, such as the 2 in `ROWS 2 PRECEDING`, are computed.
+    /// Example: SQLite computes them per partition and reads a non-constant offset as NULL.
+    /// PostgreSQL computes them once, fails for `ROWS NULL PRECEDING`, and compares a RANGE
+    /// offset with the key type's in_range function.
+    fn frame_offset_evaluation(&self) -> FrameOffsetEvaluation;
+
     /// Whether a subquery used as an expression, such as `x = (SELECT ...)`,
     /// raises an error when it returns more than one row.
     ///
@@ -944,6 +951,19 @@ pub enum LimitOffsetEvaluation {
     /// checks each value, and NULL means no limit. Example: `LIMIT -1` is an error.
     ByDialect,
 }
+
+/// How the offsets of a window frame are computed
+/// ([Dialect::frame_offset_evaluation]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameOffsetEvaluation {
+    /// SQLite: at the start of each partition. An offset must be a non-negative constant
+    /// number, and a RANGE frame adds or subtracts it.
+    EachPartition,
+    /// PostgreSQL: once, before the first row. The dialect checks each offset
+    /// ([NodeOp::FrameOffset]) and tests rows against RANGE bounds ([NodeOp::RangeBound]).
+    ByDialect,
+}
+
 /// Which UPDATE of a child row checks the foreign key of the row when the
 /// UPDATE assigns the child key columns, and the new child key is equal to
 /// the old one.

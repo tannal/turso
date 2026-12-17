@@ -2124,7 +2124,6 @@ fn bind_typed_window(
         input_collation: chosen.input_collation,
     };
     let (func, window) = if aggregate {
-        check_typed_aggregate_frame(&window.frame)?;
         let func = resolver
             .catalog
             .typer()
@@ -2134,7 +2133,7 @@ fn bind_typed_window(
             crate::function::AccumulatorFunc::Agg(crate::function::AggFunc::Dialect(Arc::new(
                 aggregate,
             ))),
-            window,
+            typed_window_of_frame_reader(window),
         )
     } else {
         let func = resolver.catalog.typer().window_func(function)?;
@@ -2160,9 +2159,8 @@ fn bind_typed_window(
             }
             crate::dialect::DialectWindowFunc::Frame(_) => {
                 // The window adds each frame row to the copy that the function reads, as it adds
-                // it to an aggregate's state. So the same frames work as for a dialect aggregate.
-                check_typed_aggregate_frame(&window.frame)?;
-                window
+                // it to an aggregate's state.
+                typed_window_of_frame_reader(window)
             }
         };
         let call = crate::dialect::DialectWindowCall {
@@ -2249,30 +2247,31 @@ fn contains_window_call<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Result<boo
     Ok(found)
 }
 
-/// Rejects a frame over which core windows cannot compute a dialect aggregate as the dialect
-/// does.
-fn check_typed_aggregate_frame(frame: &crate::translate::plan::Frame) -> Result<()> {
-    check_typed_frame_has_no_offset(frame)?;
-    if !matches!(frame.start, ast::FrameBound::UnboundedPreceding) {
-        // FIXME(pg-moving-aggregate): when the frame start moves, PostgreSQL removes rows with
-        // the aggregate's inverse transition function (aggminvtransfn) or restarts the frame.
-        // A dialect aggregate has no inverse step.
-        return Err(LimboError::NotSupported(
-            "a window frame that does not start at UNBOUNDED PRECEDING is not supported"
-                .to_string(),
-        ));
+/// Returns the window that core computes for a dialect aggregate or frame window function.
+/// When the frame start moves, as in `ROWS 1 PRECEDING`, core restarts the frame for each row
+/// ([crate::translate::plan::Frame::exclude]), as PostgreSQL does for an aggregate without an
+/// inverse transition function.
+fn typed_window_of_frame_reader(
+    window: crate::translate::plan::Window,
+) -> crate::translate::plan::Window {
+    if matches!(window.frame.start, ast::FrameBound::UnboundedPreceding) {
+        return window;
     }
-    if frame.exclude.is_some() {
-        // FIXME(pg-window): PostgreSQL skips the excluded rows when it adds the frame's rows.
-        // Core restarts such a frame for each row, and no typed dialect test covers that.
-        return Err(LimboError::NotSupported(
-            "a window frame with EXCLUDE is not supported".to_string(),
-        ));
+    // FIXME(pg-moving-aggregate): PostgreSQL removes a row that leaves the frame with the
+    // aggregate's inverse transition function (aggminvtransfn), as for `sum(int4)`. Core has no
+    // call for that function, so it computes each frame again.
+    let exclude = window.frame.exclude.unwrap_or(ast::FrameExclude::NoOthers);
+    crate::translate::plan::Window {
+        frame: crate::translate::plan::Frame {
+            exclude: Some(exclude),
+            ..window.frame
+        },
+        ..window
     }
-    Ok(())
 }
 
-/// Rejects a typed window frame with an offset, as in `ROWS 1 PRECEDING`.
+/// Rejects a frame with an offset for a dialect window function that reads its partition,
+/// as in `rank() OVER (ROWS 1 PRECEDING)`.
 fn check_typed_frame_has_no_offset(frame: &crate::translate::plan::Frame) -> Result<()> {
     let has_offset = [&frame.start, &frame.end].into_iter().any(|bound| {
         matches!(
@@ -2281,9 +2280,10 @@ fn check_typed_frame_has_no_offset(frame: &crate::translate::plan::Frame) -> Res
         )
     });
     if has_offset {
-        // FIXME(pg-window): PostgreSQL fails with 22013 for a negative or NULL offset and compares
-        // a RANGE offset with the key type's in_range function. Core has SQLite's offset rules.
-        // PostgreSQL checks the offset for rank() too, which does not read the frame.
+        // FIXME(pg-window): PostgreSQL ignores the frame of these functions but still computes
+        // the offset unless its planner removed the frame. `rank() OVER (ORDER BY a ROWS 1
+        // PRECEDING)` returns rank's values and `lag(a)` with `ROWS -1 PRECEDING` fails with
+        // 22013. Core never computes the offset of a function that reads its partition.
         return Err(LimboError::NotSupported(
             "a window frame with an offset is not supported".to_string(),
         ));
@@ -2484,8 +2484,47 @@ fn bind_typed_window_frame(
     }
     let keys: Vec<&Expr> = order_by.iter().map(|(key, _, _)| key).collect();
     typing.window_frame(frame, &keys, binding.tables.as_deref())?;
+    let clause = match frame.mode {
+        ast::FrameMode::Rows => "ROWS",
+        ast::FrameMode::Range => "RANGE",
+        ast::FrameMode::Groups => "GROUPS",
+    };
     for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
         if let ast::FrameBound::Preceding(offset) | ast::FrameBound::Following(offset) = bound {
+            // An offset is one value per query, so the dialect decides about a column in it, as
+            // for LIMIT: PostgreSQL rejects `ROWS a PRECEDING` with 42P10.
+            let mut column = None;
+            walk_expr(offset, &mut |node: &Expr| -> Result<WalkControl> {
+                if matches!(node, Expr::SubqueryResult { .. }) {
+                    // FIXME(pg-window): PostgreSQL runs a subquery in an offset as an init plan
+                    // before the first row. Core computes the offset before the query's loop, so
+                    // the subquery's result is not there yet.
+                    return Err(LimboError::NotSupported(
+                        "a subquery in an offset of a window frame is not supported".to_string(),
+                    ));
+                }
+                if let Expr::Column { table, .. } | Expr::RowId { table, .. } = node {
+                    let of_query = binding.tables.as_deref().is_some_and(|tables| {
+                        tables.find_outer_query_ref_by_internal_id(*table).is_none()
+                    });
+                    if of_query {
+                        column = Some(crate::dialect::RowCountColumn::OfQuery);
+                    }
+                }
+                Ok(WalkControl::Continue)
+            })?;
+            if let Some(column) = column {
+                resolver
+                    .catalog
+                    .dialect
+                    .checks()
+                    .check_row_count_column(&[clause], &mut |_| Ok(column))?;
+                // Only a dialect that accepts a column here gets this error. Core computes an
+                // offset one time, before the first row, so the offset cannot read a row.
+                return Err(LimboError::NotSupported(
+                    "an offset of a window frame that reads a column is not supported".to_string(),
+                ));
+            }
             inline_calls_of_window_part(binding, offset)?;
         }
     }

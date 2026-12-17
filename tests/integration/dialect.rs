@@ -2570,6 +2570,45 @@ mod typing {
                     }
                     Ok(values[0].clone())
                 }
+                NodeOp::FrameOffset { .. } => {
+                    count_call(&self.calls, "frame_offset");
+                    if matches!(values[0], Value::Null) || int(values[0]) < 0 {
+                        return Err(dialect_error("22013", "wrong frame offset".to_string()));
+                    }
+                    Ok(values[0].clone())
+                }
+                NodeOp::RangeBound {
+                    bound,
+                    preceding,
+                    order,
+                    nulls,
+                    ..
+                } => {
+                    count_call(&self.calls, "range_bound");
+                    let descending = order == turso_core::ast::SortOrder::Desc;
+                    let is_end = bound == turso_core::dialect::FrameBoundPosition::End;
+                    let row_is_null = matches!(values[0], Value::Null);
+                    if row_is_null || matches!(values[1], Value::Null) {
+                        // Core sorts NULL first in ASC and last in DESC.
+                        let nulls_first = nulls.map_or(!descending, |nulls| {
+                            nulls == turso_core::ast::NullsOrder::First
+                        });
+                        let both = matches!((values[0], values[1]), (Value::Null, Value::Null));
+                        return Ok(boolean(both || (row_is_null == nulls_first) == is_end));
+                    }
+                    let (row, current) = (int(values[0]), int(values[1]));
+                    let offset = int(values[2]);
+                    let edge = if preceding != descending {
+                        current - offset
+                    } else {
+                        current + offset
+                    };
+                    Ok(boolean(if is_end != descending {
+                        row <= edge
+                    } else {
+                        row >= edge
+                    }))
+                }
                 NodeOp::Relabel { .. } => {
                     unreachable!("the test dialect converts no relabeled value")
                 }
@@ -2920,6 +2959,11 @@ mod typing {
         // The typer's function checks each count (NodeOp::LimitOffsetCheck).
         fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
             turso_core::dialect::LimitOffsetEvaluation::ByDialect
+        }
+
+        // The typer's function checks each window frame offset (NodeOp::FrameOffset).
+        fn frame_offset_evaluation(&self) -> turso_core::dialect::FrameOffsetEvaluation {
+            turso_core::dialect::FrameOffsetEvaluation::ByDialect
         }
 
         fn compound_order_by_terms(&self) -> turso_core::dialect::CompoundOrderByTerms {
@@ -3273,7 +3317,10 @@ mod typing {
                             multidims,
                         } => element_type(ty) == Some(element) && !multidims,
                         NodeOp::Row { ty } => ty == RECORD,
-                        NodeOp::RowNullTest { .. } | NodeOp::LimitOffsetCheck { .. } => true,
+                        NodeOp::RowNullTest { .. }
+                        | NodeOp::LimitOffsetCheck { .. }
+                        | NodeOp::FrameOffset { .. }
+                        | NodeOp::RangeBound { .. } => true,
                         NodeOp::SqlValue { function, .. } => {
                             function == ast::SqlValueFunction::CurrentDate
                         }
@@ -4315,9 +4362,17 @@ mod typing {
             &mut self,
             frame: &mut turso_core::ast::FrameClause,
             order_by: &[&Expr],
-            _context: &dyn ColumnTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<()> {
             self.log(format!("window_frame {:?} {}", frame.mode, order_by.len()));
+            // An offset with no type, such as a parameter, is an integer.
+            for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
+                if let turso_core::ast::FrameBound::Preceding(offset)
+                | turso_core::ast::FrameBound::Following(offset) = bound
+                {
+                    self.settle(offset, INT, context);
+                }
+            }
             Ok(())
         }
 
@@ -5724,8 +5779,7 @@ fn typer_chooses_aggregates() {
 }
 
 /// The typer picks the window call's function, and name binding binds and types its window.
-/// The typer checks the window definition. Core does not compute the call yet, so the
-/// statement then fails.
+/// The typer checks the window definition.
 #[test]
 fn typer_chooses_window_calls() {
     let (dialect, _db, conn) = typing_db("typer_chooses_window_calls.db");
@@ -5786,8 +5840,12 @@ fn typer_chooses_window_calls() {
             "window_definition copies w",
             "type_node Literal",
             "window_frame Rows 1",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
         ],
-        Some("a window frame with an offset is not supported"),
+        None,
     );
     // The typer refuses a window that does not exist.
     check(
@@ -5950,13 +6008,93 @@ fn typer_runs_window_functions_that_read_the_frame() {
          WINDOW w AS (ORDER BY a) ORDER BY a",
         &["1|-2|2|1", "1|-2|2|1", "2|2|4|3", "2|2|4|3", "3|2|5|5"],
     );
+}
+
+/// The dialect checks each frame offset once, before the first row, and tests the rows of a
+/// RANGE frame with an offset. When the frame start moves, core restarts the frame per row.
+#[test]
+fn typer_runs_window_frames_with_offsets() {
+    let (dialect, _db, conn) = typed_tables_db("typer_runs_window_frames_with_offsets.db");
+    conn.execute("INSERT INTO t VALUES (1, 'z'), (2, NULL)")
+        .unwrap();
+    dialect.reset_calls();
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT a, sum(a) OVER (PARTITION BY a ORDER BY a ROWS 1 PRECEDING) FROM t ORDER BY a, 2",
+        &["1|1", "1|2", "2|2", "2|4", "3|3"],
+    );
+    // One offset for the query, and one state for the frame of each row.
+    for (name, calls) in [("frame_offset", 1), ("sum.start", 5), ("sum.step", 7)] {
+        assert_eq!(dialect.calls(name), calls, "{name}");
+    }
+    check(
+        "SELECT a, count(*) OVER (ORDER BY a GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t \
+         ORDER BY a",
+        &["1|4", "1|4", "2|5", "2|5", "3|3"],
+    );
+    check(
+        "SELECT a, sum(a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED \
+         FOLLOWING EXCLUDE CURRENT ROW) FROM t ORDER BY a",
+        &["1|8", "1|8", "2|7", "2|7", "3|6"],
+    );
+    // A function that reads its frame gets the rows of each frame.
+    check(
+        "SELECT a, frame_value(a, 0) OVER w, frame_value(a, 1) OVER w FROM t \
+         WINDOW w AS (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) ORDER BY a, 2",
+        &["1|1|2", "1|2|2", "2|2|3", "2|3|-1", "3|0|0"],
+    );
+    check(
+        "SELECT a, frame_value(a, 0) OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND UNBOUNDED \
+         FOLLOWING EXCLUDE GROUP) FROM t ORDER BY a",
+        &["1|2", "1|2", "2|3", "2|3", "3|0"],
+    );
+    // The dialect says which rows are in the range of the current row.
+    dialect.reset_calls();
+    check(
+        "SELECT a, count(*) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t \
+         ORDER BY a",
+        &["1|4", "1|4", "2|5", "2|5", "3|3"],
+    );
+    assert_eq!(dialect.calls("frame_offset"), 2);
+    assert!(dialect.calls("range_bound") > 0);
+    check(
+        "SELECT a, count(*) OVER (ORDER BY a RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING), \
+         count(*) OVER (ORDER BY a DESC RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING) FROM u \
+         ORDER BY a",
+        &["NULL|1|1", "1|2|1", "3|1|0"],
+    );
+    // The code of the dialect refuses an offset, also in a query with no
+    // rows. Each parameter is -1: the test dialect has no negative constant.
     for sql in [
-        "SELECT frame_value(a, 0) OVER (ORDER BY a ROWS 1 PRECEDING) FROM t",
-        "SELECT frame_value(a, 0) OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM t",
-        "SELECT frame_value(a, 0) OVER (ORDER BY a ROWS UNBOUNDED PRECEDING EXCLUDE TIES) FROM t",
+        "SELECT sum(a) OVER (ORDER BY a ROWS ? PRECEDING) FROM t",
+        "SELECT sum(a) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND ? FOLLOWING) FROM t WHERE a < 0",
     ] {
-        let error = typed_error(&conn, sql).to_string();
-        assert!(error.ends_with("is not supported"), "{sql}: {error}");
+        let mut statement = conn.prepare(sql).unwrap();
+        statement
+            .bind_at(
+                std::num::NonZero::new(1).unwrap(),
+                Value::Numeric(Numeric::Integer(-1)),
+            )
+            .unwrap();
+        match statement.run_collect_rows() {
+            Err(LimboError::Dialect(error)) => {
+                assert_eq!(error.message, "wrong frame offset", "{sql}")
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    for (sql, error) in [
+        (
+            "SELECT sum(a) OVER (ORDER BY a ROWS a PRECEDING) FROM t",
+            "an offset of a window frame that reads a column is not supported",
+        ),
+        (
+            "SELECT sum(a) OVER (ORDER BY a ROWS (SELECT 1) PRECEDING) FROM t",
+            "a subquery in an offset of a window frame is not supported",
+        ),
+    ] {
+        let message = typed_error(&conn, sql).to_string();
+        assert!(message.ends_with(error), "{sql}: {message}");
     }
 }
 

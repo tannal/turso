@@ -1,6 +1,7 @@
 use crate::alloc::TursoSliceExt;
 use crate::ast::Name;
 use crate::ast::{Expr, FrameBound, Literal, Over, SortOrder, TableInternalId};
+use crate::dialect::{FrameBoundPosition, FrameOffsetEvaluation};
 use crate::function::{AccumulatorFunc, AggFunc, WindowFunc};
 use crate::namespace::NamespaceRef;
 use crate::schema::ident::Ident;
@@ -1035,6 +1036,10 @@ pub struct WindowRegisters {
     /// `None` for any other end (CURRENT ROW, UNBOUNDED FOLLOWING), which
     /// need no waiting. Mirrors SQLite's `regEnd` (window.c:2885-2887).
     end_offset_reg: Option<usize>,
+    /// Two registers with the frame's start and end offsets, for a dialect that computes them
+    /// once before the first row ([FrameOffsetEvaluation::ByDialect]). Each partition start
+    /// copies them to `start_offset_reg` and `end_offset_reg`, which the countdowns change.
+    computed_offsets: Option<usize>,
     /// The first and last buffer rowid of the frame as it stands right now.
     /// Only used when the window has an EXCLUDE clause. EXCLUDE means we
     /// cannot keep a running total as rows come and go, because which rows
@@ -1134,29 +1139,32 @@ fn build_order_by_key_info(
         .collect()
 }
 
-/// Which side of the frame an offset belongs to. Selects the error
-/// message wording ("starting" vs "ending").
-#[derive(Clone, Copy)]
-enum FrameBoundPosition {
-    Start,
-    End,
-}
-
 /// Evaluate a frame-offset expression into `reg`, then emit the runtime
 /// non-negative check. A non-constant offset (a per-row column
 /// reference, say) is loaded as NULL rather than evaluated, mirroring
 /// SQLite's substitution at `window.c:1166-1171`: the check then rejects
 /// it, but only once a partition is actually processed — a statement
 /// over an empty table never evaluates the offset and never errors.
+///
+/// `computed` is the register that already holds the offset when the dialect computed and
+/// checked it before the first row ([emit_computed_frame_offsets]). It is copied from there.
 fn emit_frame_offset(
     program: &mut ProgramBuilder,
     plan: &SelectPlan,
     resolver: &Resolver,
     expr: &Expr,
     reg: usize,
-    mode: crate::ast::FrameMode,
     pos: FrameBoundPosition,
+    computed: Option<usize>,
 ) -> Result<()> {
+    if let Some(computed) = computed {
+        program.emit_insn(Insn::Copy {
+            src_reg: computed,
+            dst_reg: reg,
+            extra_amount: 0,
+        });
+        return Ok(());
+    }
     let is_constant = is_constant_frame_offset(expr, resolver)?;
     if is_constant {
         translate_expr_no_constant_opt(
@@ -1173,7 +1181,8 @@ fn emit_frame_offset(
             dest_end: None,
         });
     }
-    let integer_only = match mode {
+    let window = plan.window.as_ref().expect("missing window");
+    let integer_only = match window.frame.mode {
         crate::ast::FrameMode::Range => false,
         crate::ast::FrameMode::Rows | crate::ast::FrameMode::Groups => true,
     };
@@ -1423,6 +1432,7 @@ impl EmitWindow {
         }
         let minmax =
             allocate_window_minmax(program, window, &plan.table_references, &t_ctx.resolver)?;
+        let computed_offsets = emit_computed_frame_offsets(program, plan, &t_ctx.resolver)?;
 
         // Window function processing is similar to aggregation processing in how results are mapped
         // to registers. Each function expression is stored in `expr_to_reg_cache` along with its
@@ -1515,6 +1525,7 @@ impl EmitWindow {
                     }
                     _ => None,
                 },
+                computed_offsets,
                 frame_start_rowid,
                 frame_end_rowid,
                 row_output_return: program.alloc_register(),
@@ -1689,8 +1700,8 @@ impl EmitWindow {
                 &t_ctx.resolver,
                 offset_expr,
                 start_offset_reg,
-                window.frame.mode,
                 FrameBoundPosition::Start,
+                registers.computed_offsets,
             )?;
         }
         if let Some(end_offset_reg) = registers.end_offset_reg {
@@ -1706,8 +1717,8 @@ impl EmitWindow {
                 &t_ctx.resolver,
                 offset_expr,
                 end_offset_reg,
-                window.frame.mode,
                 FrameBoundPosition::End,
+                registers.computed_offsets.map(|start| start + 1),
             )?;
         }
         emit_insert_row_into_buffer(
@@ -1899,6 +1910,7 @@ impl EmitWindow {
                         cursors.csr_end,
                         label_done,
                         &t_ctx.resolver,
+                        FrameBoundPosition::End,
                     )?;
                     emit_window_op(
                         program,
@@ -2002,6 +2014,7 @@ impl EmitWindow {
                         cursors.csr_end,
                         label_done,
                         &t_ctx.resolver,
+                        FrameBoundPosition::End,
                     )?;
                 }
                 // A `<expr> FOLLOWING` end delays both producing the
@@ -2056,6 +2069,48 @@ impl EmitWindow {
 
         Ok(())
     }
+}
+
+/// Emits the frame's start and end offsets once, before the first row, for a dialect that
+/// computes them that way ([FrameOffsetEvaluation::ByDialect]), as PostgreSQL's
+/// calculate_frame_offsets. Returns the first of the two registers, or None for SQLite and for
+/// a frame without offsets.
+fn emit_computed_frame_offsets(
+    program: &mut ProgramBuilder,
+    plan: &SelectPlan,
+    resolver: &Resolver,
+) -> Result<Option<usize>> {
+    let frame = &plan.window.as_ref().expect("missing window").frame;
+    let offsets = [
+        (&frame.start, FrameBoundPosition::Start),
+        (&frame.end, FrameBoundPosition::End),
+    ]
+    .map(|(bound, position)| match bound {
+        FrameBound::Preceding(offset) | FrameBound::Following(offset) => Some((offset, position)),
+        _ => None,
+    });
+    if resolver.catalog.dialect.frame_offset_evaluation() == FrameOffsetEvaluation::EachPartition
+        || offsets.iter().all(Option::is_none)
+    {
+        return Ok(None);
+    }
+    let registers = program.alloc_registers(2);
+    for (i, (offset, position)) in offsets
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, o)| Some((i, o?)))
+    {
+        crate::translate::expr::translate_frame_offset(
+            program,
+            Some(&plan.table_references),
+            offset,
+            frame.mode,
+            position,
+            registers + i,
+            resolver,
+        )?;
+    }
+    Ok(Some(registers))
 }
 
 /// Compare the ORDER BY values at `reg_new` against the remembered ones at
@@ -2697,6 +2752,7 @@ fn emit_window_range_test(
     csr2: CursorID,
     target_pc: BranchOffset,
     resolver: &Resolver,
+    bound: FrameBoundPosition,
 ) -> Result<()> {
     let window = plan.window.as_ref().expect("missing window");
     let [(order_expr, sort_order, nulls_order)] = window.order_by.as_slice() else {
@@ -2705,6 +2761,70 @@ fn emit_window_range_test(
     let Expr::Column { column, .. } = order_expr else {
         unreachable!("window ORDER BY expressions are buffer columns after rewrite");
     };
+    if resolver.catalog.dialect.frame_offset_evaluation() == FrameOffsetEvaluation::ByDialect {
+        // Each test here has the current row on one side. The dialect answers it as: is the
+        // other row on the frame's side of `bound`?
+        let (row, current, jumps_when) = match (bound, op) {
+            // current + offset <= row: the row is at the start or after it.
+            (FrameBoundPosition::Start, RangeCmp::Le) => (csr2, csr1, true),
+            // row + offset >= current: the same.
+            (FrameBoundPosition::Start, RangeCmp::Ge) => (csr1, csr2, true),
+            // row + offset > current: the row is after the end.
+            (FrameBoundPosition::End, RangeCmp::Gt) => (csr1, csr2, false),
+            // current + offset >= row: the row is at the end or before it.
+            (FrameBoundPosition::End, RangeCmp::Ge) => (csr2, csr1, true),
+            _ => unreachable!("the window emitter has no such RANGE test"),
+        };
+        let frame_bound = match bound {
+            FrameBoundPosition::Start => &window.frame.start,
+            FrameBoundPosition::End => &window.frame.end,
+        };
+        let (preceding, offset) = match frame_bound {
+            FrameBound::Preceding(offset) => (true, offset),
+            FrameBound::Following(offset) => (false, offset),
+            _ => unreachable!("a RANGE test is for a bound with an offset"),
+        };
+        let arguments = program.alloc_registers(3);
+        for (i, cursor_id) in [row, current].into_iter().enumerate() {
+            program.emit_insn(Insn::Column {
+                cursor_id,
+                column: *column,
+                dest: arguments + i,
+                default: None,
+            });
+        }
+        program.emit_insn(Insn::Copy {
+            src_reg: offset_reg,
+            dst_reg: arguments + 2,
+            extra_amount: 0,
+        });
+        let reg = program.alloc_register();
+        crate::translate::expr::translate_range_bound(
+            program,
+            Some(&plan.table_references),
+            bound,
+            preceding,
+            (order_expr, *sort_order, *nulls_order),
+            offset,
+            arguments,
+            reg,
+            resolver,
+        )?;
+        program.emit_insn(if jumps_when {
+            Insn::If {
+                reg,
+                target_pc,
+                jump_if_null: false,
+            }
+        } else {
+            Insn::IfNot {
+                reg,
+                target_pc,
+                jump_if_null: false,
+            }
+        });
+        return Ok(());
+    }
     let reg1 = program.alloc_register();
     let reg2 = program.alloc_register();
     program.emit_insn(Insn::Column {
@@ -2927,6 +3047,7 @@ fn emit_window_op(
                             cursor_for_op,
                             label_done,
                             &t_ctx.resolver,
+                            FrameBoundPosition::Start,
                         )?;
                     } else {
                         emit_window_range_test(
@@ -2938,6 +3059,7 @@ fn emit_window_op(
                             cursors.csr_current,
                             label_done,
                             &t_ctx.resolver,
+                            FrameBoundPosition::Start,
                         )?;
                     }
                 }
@@ -2950,6 +3072,7 @@ fn emit_window_op(
                     cursors.csr_current,
                     label_done,
                     &t_ctx.resolver,
+                    FrameBoundPosition::End,
                 )?,
                 WindowOp::ReturnRow => {
                     unreachable!("RANGE offsets never gate RETURN_ROW directly")
