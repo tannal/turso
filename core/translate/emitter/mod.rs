@@ -1540,6 +1540,7 @@ fn emit_cdc_change_id(
         &seq_name,
         &seq,
         dest_reg,
+        false,
     )
 }
 

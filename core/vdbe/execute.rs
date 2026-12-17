@@ -13925,6 +13925,7 @@ pub(super) fn op_set_sequence_currval(
             namespace,
             seq_name,
             value_reg,
+            is_nextval,
         },
         insn
     );
@@ -13938,7 +13939,7 @@ pub(super) fn op_set_sequence_currval(
             )
         })?;
 
-    connection.set_sequence_currval(*db, &mangle_name(*namespace, seq_name), value);
+    connection.set_sequence_currval(*db, &mangle_name(*namespace, seq_name), value, *is_nextval);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }

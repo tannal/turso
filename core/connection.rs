@@ -496,9 +496,14 @@ pub(crate) enum CompiledSetting {
 /// The MVCC transaction of each attached database, by database id.
 type AttachedMvTxs = HashMap<usize, (crate::mvcc::database::TxID, TransactionMode)>;
 
-/// The last value that each sequence gave to a connection, by the database
-/// and the normalized name of the sequence.
-type SequenceCurrvals = HashMap<(usize, String), i64>;
+/// The sequence values that one connection has seen.
+#[derive(Default)]
+struct SequenceCurrvals {
+    /// The last value of each sequence, by database id and normalized name (for currval()).
+    values: HashMap<(usize, String), i64>,
+    /// The sequence of the last nextval (for lastval()). setval does not change it.
+    last_nextval: Option<(usize, String)>,
+}
 
 /// Database connection handle.
 ///
@@ -4215,12 +4220,24 @@ impl Connection {
     }
 
     /// Record that this connection has seen a value from the named sequence (for currval).
-    pub(crate) fn set_sequence_currval(&self, database_id: usize, name: &str, value: i64) {
-        let normalized = crate::util::normalize_ident(self.ident_rules(), name);
-        self.sequence_currvals
-            .write()
-            .get_or_insert_with(Box::default)
-            .insert((database_id, normalized), value);
+    /// `is_nextval` also makes it the sequence of lastval().
+    pub(crate) fn set_sequence_currval(
+        &self,
+        database_id: usize,
+        name: &str,
+        value: i64,
+        is_nextval: bool,
+    ) {
+        let key = (
+            database_id,
+            crate::util::normalize_ident(self.ident_rules(), name),
+        );
+        let mut currvals = self.sequence_currvals.write();
+        let currvals = currvals.get_or_insert_with(Box::default);
+        if is_nextval {
+            currvals.last_nextval = Some(key.clone());
+        }
+        currvals.values.insert(key, value);
     }
 
     /// Get the last value returned by nextval/setval for the named sequence on this connection.
@@ -4229,6 +4246,7 @@ impl Connection {
         self.sequence_currvals
             .read()
             .as_deref()?
+            .values
             .get(&(database_id, normalized))
             .copied()
     }
@@ -4240,16 +4258,25 @@ impl Connection {
     /// on the fresh sequence must error with "not yet defined in this
     /// session" until a nextval/setval establishes it.
     pub(crate) fn clear_sequence_currval(&self, database_id: usize, name: &str) {
-        let normalized = crate::util::normalize_ident(self.ident_rules(), name);
+        let key = (
+            database_id,
+            crate::util::normalize_ident(self.ident_rules(), name),
+        );
         if let Some(currvals) = self.sequence_currvals.write().as_deref_mut() {
-            currvals.remove(&(database_id, normalized));
+            currvals.values.remove(&key);
+            // After `DROP SEQUENCE s`, lastval() fails until the next nextval, even if a
+            // new sequence `s` is created.
+            if currvals.last_nextval.as_ref() == Some(&key) {
+                currvals.last_nextval = None;
+            }
         }
     }
 
     /// Drop this connection's currval entries for every sequence.
     pub fn clear_sequence_currvals(&self) {
         if let Some(currvals) = self.sequence_currvals.write().as_deref_mut() {
-            currvals.clear();
+            currvals.values.clear();
+            currvals.last_nextval = None;
         }
     }
 
@@ -4258,8 +4285,29 @@ impl Connection {
     /// database id.
     pub(crate) fn clear_sequence_currvals_of_database(&self, database_id: usize) {
         if let Some(currvals) = self.sequence_currvals.write().as_deref_mut() {
-            currvals.retain(|(db, _), _| *db != database_id);
+            currvals.values.retain(|(db, _), _| *db != database_id);
+            if currvals
+                .last_nextval
+                .as_ref()
+                .is_some_and(|(db, _)| *db == database_id)
+            {
+                currvals.last_nextval = None;
+            }
         }
+    }
+
+    /// Returns the database id, normalized name and currval of the sequence of this
+    /// connection's last nextval, for lastval(). None when there was no nextval or the
+    /// sequence was dropped since.
+    pub fn last_used_sequence_value(&self) -> Option<(usize, String, i64)> {
+        let currvals = self.sequence_currvals.read();
+        let currvals = currvals.as_deref()?;
+        let (database_id, name) = currvals.last_nextval.clone()?;
+        let value = *currvals
+            .values
+            .get(&(database_id, name.clone()))
+            .expect("nextval sets the currval of the sequence that it records");
+        Some((database_id, name, value))
     }
 
     /// Total times this connection's autonomous sequence inner-tx ran into

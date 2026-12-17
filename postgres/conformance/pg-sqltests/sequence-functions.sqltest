@@ -138,7 +138,6 @@ expect {
     4|
 }
 
-@compat-gap "function:lastval"
 test lastval-gives-the-last-value-of-the-session {
     CREATE SEQUENCE sf_e;
     SELECT nextval('sf_e');
@@ -148,9 +147,162 @@ expect {
     1
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    function lastval\(\) is not supported
+
+test lastval-before-nextval-is-not-defined {
+    SELECT lastval();
+}
+@sqlstate 55000
+expect error {
+    lastval is not yet defined in this session
+}
+
+# lastval reads the sequence of the last nextval. setval does not change
+# which sequence that is, but it changes the currval of that sequence.
+test lastval-reads-the-sequence-of-the-last-nextval {
+    CREATE SEQUENCE sf_lv_a;
+    CREATE SEQUENCE sf_lv_b START 10;
+    SELECT nextval('sf_lv_a');
+    SELECT setval('sf_lv_b', 50);
+    SELECT lastval();
+    SELECT nextval('sf_lv_b');
+    SELECT lastval();
+    SELECT setval('sf_lv_b', 70);
+    SELECT lastval();
+    SELECT pg_typeof(lastval());
+}
+expect {
+    1
+    50
+    1
+    51
+    51
+    70
+    70
+    bigint
+}
+
+test lastval-after-setval-alone-is-not-defined {
+    CREATE SEQUENCE sf_lv_c START 10;
+    SELECT setval('sf_lv_c', 50);
+    SELECT lastval();
+}
+@sqlstate 55000
+expect error {
+    lastval is not yet defined in this session
+}
+
+test lastval-of-a-dropped-sequence-is-not-defined {
+    CREATE SEQUENCE sf_lv_d;
+    CREATE SEQUENCE sf_lv_e;
+    SELECT nextval('sf_lv_d');
+    SELECT nextval('sf_lv_e');
+    DROP SEQUENCE sf_lv_e;
+    SELECT lastval();
+}
+@sqlstate 55000
+expect error {
+    lastval is not yet defined in this session
+}
+
+test lastval-needs-select-or-usage-on-the-sequence {
+    CREATE SEQUENCE sf_lv_f;
+    CREATE ROLE sf_lv_update;
+    GRANT UPDATE ON SEQUENCE sf_lv_f TO sf_lv_update;
+    SET ROLE sf_lv_update;
+    SELECT nextval('sf_lv_f');
+    SELECT lastval();
+}
+@sqlstate 42501
+expect error {
+    permission denied for sequence sf_lv_f
+}
+
+test lastval-with-select-or-usage-on-the-sequence {
+    CREATE SEQUENCE sf_lv_g;
+    CREATE ROLE sf_lv_usage;
+    GRANT USAGE ON SEQUENCE sf_lv_g TO sf_lv_usage;
+    SET ROLE sf_lv_usage;
+    SELECT nextval('sf_lv_g');
+    SELECT lastval();
+    RESET ROLE;
+    REVOKE USAGE ON SEQUENCE sf_lv_g FROM sf_lv_usage;
+    GRANT SELECT ON SEQUENCE sf_lv_g TO sf_lv_usage;
+    SET ROLE sf_lv_usage;
+    SELECT lastval();
+}
+expect {
+    1
+    1
+    1
+}
+
+test lastval-after-an-insert-into-a-serial-column {
+    CREATE TABLE sf_lv_t (id serial, v text);
+    INSERT INTO sf_lv_t (v) VALUES ('x'), ('y');
+    SELECT lastval();
+}
+expect {
+    2
+}
+
+# CREATE TABLE and the other statements take oids. That is not a nextval.
+test lastval-after-other-statements-that-create-and-drop {
+    CREATE SEQUENCE sf_lv_i START 3;
+    SELECT nextval('sf_lv_i');
+    CREATE TABLE sf_lv_i_t (i int);
+    SELECT lastval();
+    CREATE INDEX sf_lv_i_x ON sf_lv_i_t (i);
+    SELECT lastval();
+    ALTER TABLE sf_lv_i_t ADD COLUMN j int DEFAULT 1;
+    SELECT lastval();
+    CREATE SEQUENCE sf_lv_j;
+    SELECT lastval();
+    DROP SEQUENCE sf_lv_j;
+    SELECT lastval();
+    DROP TABLE sf_lv_i_t;
+    SELECT lastval(), currval('sf_lv_i');
+}
+expect {
+    3
+    3
+    3
+    3
+    3
+    3
+    3|3
+}
+
+test lastval-after-create-table-in-a-transaction {
+    CREATE SEQUENCE sf_lv_k START 3;
+    SELECT nextval('sf_lv_k');
+    BEGIN;
+    CREATE TABLE sf_lv_k_t (i int);
+    SELECT lastval();
+    SELECT nextval('sf_lv_k');
+    CREATE INDEX sf_lv_k_x ON sf_lv_k_t (i);
+    ALTER TABLE sf_lv_k_t ADD COLUMN j int;
+    SELECT lastval();
+    DROP TABLE sf_lv_k_t;
+    COMMIT;
+    SELECT lastval();
+}
+expect {
+    3
+    3
+    4
+    4
+    4
+}
+
+test lastval-after-discard-all-is-not-defined {
+    CREATE SEQUENCE sf_lv_h;
+    SELECT nextval('sf_lv_h');
+    DISCARD ALL;
+    SELECT lastval();
+}
+@sqlstate 55000
+expect error {
+    lastval is not yet defined in this session
 }
 
 @compat-gap "function:nextval"
