@@ -498,3 +498,18 @@ test query-only-blocks-setval-in-wal {
 expect error {
     readonly
 }
+
+# --- Reading a sequence in FROM ---
+
+# A correlated subquery reads the sequence again each time it runs, so each
+# row sees the nextval of the rows before it.
+test sequence-relation-is-read-again-for-each-row-of-a-correlated-subquery {
+    CREATE SEQUENCE rescan_seq;
+    SELECT g.n, (SELECT last_value FROM rescan_seq WHERE g.n > 0)
+    FROM (SELECT nextval('rescan_seq') AS n FROM (VALUES (1), (2), (3))) g;
+}
+expect {
+    1|1
+    2|2
+    3|3
+}

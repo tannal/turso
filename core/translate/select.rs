@@ -759,6 +759,7 @@ fn bind_expanded_select(
         simple_aggregate: None,
         codegen_error: None,
         bound_clauses: None,
+        sequence_state: None,
     };
 
     // Like SQLite's resolveSelectStep, every name of every clause is bound
@@ -1206,22 +1207,19 @@ pub(super) fn plan_bound_select(
     } = *clauses;
     if let Some((namespace, sequence)) = sequence {
         let value = program.alloc_register();
-        let called = program.alloc_register();
-        super::sequence::emit_sequence_state_read(
-            program,
-            resolver,
-            namespace,
-            &sequence.name,
-            &sequence,
-            value,
-            called,
-        )?;
-        for (index, register) in [(0, value), (2, called)] {
+        let is_called = program.alloc_register();
+        for (index, register) in [(0, value), (2, is_called)] {
             let ast::Expr::Cast { expr, .. } = &mut plan.result_columns[index].expr else {
                 unreachable!("the sequence view casts its state columns");
             };
             **expr = ast::Expr::Register { register };
         }
+        plan.sequence_state = Some(Box::new(super::sequence::SequenceStateRead {
+            namespace,
+            sequence,
+            value,
+            is_called,
+        }));
     }
     super::row_security::plan_filters(
         program,
@@ -1963,6 +1961,7 @@ fn bind_values(
         simple_aggregate: None,
         codegen_error: None,
         bound_clauses: None,
+        sequence_state: None,
     };
 
     validate_expr_correct_column_counts(&plan, &*resolver.catalog.dialect)?;

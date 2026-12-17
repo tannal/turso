@@ -329,6 +329,16 @@ pub(crate) fn emit_disk_read_nextval(
     Ok(())
 }
 
+/// A read of a sequence's `last_value` and `is_called` into two registers
+/// ([emit_sequence_state_read]).
+#[derive(Debug, Clone)]
+pub(super) struct SequenceStateRead {
+    pub(super) namespace: NamespaceRef,
+    pub(super) sequence: Box<Sequence>,
+    pub(super) value: usize,
+    pub(super) is_called: usize,
+}
+
 /// Emit bytecode that reads the state row `(value, is_called)` of a sequence
 /// from its backing table into `value_reg` and `is_called_reg`. The read runs
 /// in a transaction of its own when the connection has one that may not see

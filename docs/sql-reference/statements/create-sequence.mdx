@@ -300,6 +300,8 @@ SELECT last_value, is_called FROM s;  -- 10 | 1
 `last_value` is the value of the last call, or the start value before the first.
 The read shows the calls of other connections and the earlier calls of the same
 transaction, as `nextval()` does, and not the snapshot of the transaction.
+A subquery reads the sequence each time it runs, so a correlated subquery sees
+the calls that the earlier rows made.
 
 ## Errors
 

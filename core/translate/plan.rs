@@ -1360,6 +1360,10 @@ pub struct SelectPlan {
     pub(super) codegen_error: Option<crate::LimboError>,
     /// Clauses that still have their bound expressions until planning consumes them.
     pub(super) bound_clauses: Option<Box<super::select::BoundSelectClauses>>,
+    /// Set when this SELECT is a sequence in FROM: which sequence to read, and the registers
+    /// for `last_value` and `is_called`. The read is emitted inside the SELECT, so it runs
+    /// again each time the SELECT runs.
+    pub(super) sequence_state: Option<Box<super::sequence::SequenceStateRead>>,
 }
 
 impl SelectPlan {
