@@ -116,6 +116,7 @@ pub(super) fn plan_update(
 pub(super) fn split_update_set_values(
     mut expr: Box<Expr>,
     target_count: usize,
+    dialect: &dyn crate::dialect::Dialect,
 ) -> crate::Result<SmallVec<[Box<Expr>; 1]>> {
     while let Expr::Parenthesized(exprs) = expr.as_mut() {
         if exprs.len() != 1 {
@@ -123,14 +124,8 @@ pub(super) fn split_update_set_values(
         }
         expr = exprs.pop().expect("single parenthesized expr");
     }
-
-    match *expr {
-        Expr::Parenthesized(vals) => {
-            if vals.len() != target_count {
-                bail_parse_error!("{} columns assigned {} values", target_count, vals.len());
-            }
-            Ok(SmallVec::from_vec(vals))
-        }
+    let values = match *expr {
+        Expr::Parenthesized(vals) => SmallVec::from_vec(vals),
         Expr::SubqueryResult {
             subquery_id,
             lhs,
@@ -142,36 +137,35 @@ pub(super) fn split_update_set_values(
                     column,
                     row_count_reg,
                 },
-        } => {
-            if num_regs != target_count {
-                bail_parse_error!("{} columns assigned {} values", target_count, num_regs);
-            }
-            Ok((0..num_regs)
-                .map(|offset| {
-                    Box::new(Expr::SubqueryResult {
-                        subquery_id,
-                        lhs: lhs.clone(),
-                        not_in,
-                        query_type: ast::SubqueryType::RowValue {
-                            result_reg_start,
-                            num_regs: 1,
-                            column: column + offset,
-                            row_count_reg,
-                        },
-                    })
+        } => (0..num_regs)
+            .map(|offset| {
+                Box::new(Expr::SubqueryResult {
+                    subquery_id,
+                    lhs: lhs.clone(),
+                    not_in,
+                    query_type: ast::SubqueryType::RowValue {
+                        result_reg_start,
+                        num_regs: 1,
+                        column: column + offset,
+                        row_count_reg,
+                    },
                 })
-                .collect())
+            })
+            .collect(),
+        Expr::Subquery(_) => {
+            return Err(crate::LimboError::InternalError(
+                "UPDATE set clause subquery should be bound before normalization".to_string(),
+            ))
         }
-        Expr::Subquery(_) => Err(crate::LimboError::InternalError(
-            "UPDATE set clause subquery should be bound before normalization".to_string(),
-        )),
-        _ => {
-            if target_count != 1 {
-                bail_parse_error!("{} columns assigned 1 values", target_count);
-            }
-            Ok(smallvec::smallvec![expr])
-        }
+        _ => smallvec::smallvec![expr],
+    };
+    if values.len() != target_count {
+        return Err(dialect.refusal_error(Refusal::SetValueCount {
+            columns: target_count,
+            values: values.len(),
+        }));
     }
+    Ok(values)
 }
 
 pub(super) fn translate_update_for_schema_change(
@@ -731,7 +725,11 @@ fn bind_update_clauses(
                             connection,
                         )
                     })?;
-                    resolver.typing.assign_set_values(set, &read_scope_tables)?;
+                    resolver.typing.assign_set_values(
+                        set,
+                        &read_scope_tables,
+                        &*resolver.catalog.dialect,
+                    )?;
                 }
                 set_aggregates = query.aggregates.take();
                 set_queries = query.subqueries.take();
@@ -957,6 +955,7 @@ pub(super) fn assign_set_values(
     set: &mut ast::Set,
     tables: &TableReferences,
     typing: &crate::translate::typing::StatementTypingState,
+    dialect: &dyn crate::dialect::Dialect,
 ) -> crate::Result<()> {
     let table = &tables.joined_tables()[0].table;
     let column = |name: &ast::Name| {
@@ -972,20 +971,36 @@ pub(super) fn assign_set_values(
             Some(tables),
         ),
     };
-    match (set.col_names.as_slice(), set.expr.as_mut()) {
-        ([name], value) => assign(value, name),
-        (names, Expr::Parenthesized(values)) if values.len() == names.len() => {
-            for (value, name) in values.iter_mut().zip(names) {
-                assign(value, name)?;
+    let names = set.col_names.as_slice();
+    if let Expr::Parenthesized(values) = set.expr.as_ref() {
+        // A subquery in parentheses is one value of a row, so it has one column.
+        // Example: `UPDATE t SET (a, b) = ROW((SELECT 1, 2))` fails in PostgreSQL.
+        for value in values {
+            if let Expr::SubqueryResult {
+                query_type: ast::SubqueryType::RowValue { num_regs, .. },
+                ..
+            } = value.as_ref()
+            {
+                if *num_regs != 1 {
+                    return Err(dialect.refusal_error(Refusal::ScalarSubqueryColumnCount {
+                        columns: *num_regs,
+                        in_result_list: false,
+                    }));
+                }
             }
-            Ok(())
         }
-        // FIXME(pg-typer-hooks): PostgreSQL casts each column of the row in
-        // `SET (a, b) = (SELECT x, y FROM u)` to its target column. We have no node for one column.
-        _ => Err(crate::dialect::typer::typer_gap_error(
-            "a SET of several columns to one row value",
-        )),
+    } else if let [name] = names {
+        return assign(&mut set.expr, name);
     }
+    // PostgreSQL casts each column of the subquery's row to its own target column.
+    // Example: `UPDATE t SET (a, b) = (SELECT x, y FROM u)` casts `x` to a's type.
+    let expr = std::mem::replace(&mut set.expr, Box::new(Expr::Literal(ast::Literal::Null)));
+    let mut values = split_update_set_values(expr, names.len(), dialect)?;
+    for (value, name) in values.iter_mut().zip(names) {
+        assign(value, name)?;
+    }
+    *set.expr = Expr::Parenthesized(values.into_vec());
+    Ok(())
 }
 
 /// Binds a SET value with `bind`, or each value of a `SET (a, b) = (x, y)`.
@@ -994,18 +1009,16 @@ pub(super) fn bind_set_expr(
     expr: &mut Box<Expr>,
     bind: &mut impl FnMut(&mut Expr) -> crate::Result<()>,
 ) -> crate::Result<()> {
-    if matches!(expr.as_ref(), Expr::Default) {
-        return Ok(());
+    match expr.as_mut() {
+        Expr::Default => Ok(()),
+        // One value keeps its parentheses, because they decide what a subquery in them is.
+        // Example: `SET (a, b) = ROW((SELECT 1, 2))` fails in PostgreSQL.
+        Expr::Parenthesized(values) if values.len() == 1 => bind(&mut values[0]),
+        Expr::Parenthesized(values) => values
+            .iter_mut()
+            .try_for_each(|value| bind_set_expr(value, bind)),
+        expr => bind(expr),
     }
-    if let Expr::Parenthesized(exprs) = expr.as_mut() {
-        if exprs.len() > 1 {
-            for expr in exprs.iter_mut() {
-                bind_set_expr(expr, bind)?;
-            }
-            return Ok(());
-        }
-    }
-    bind(expr)
 }
 
 fn collect_update_set_clauses(
@@ -1026,7 +1039,7 @@ fn collect_update_set_clauses(
     let mut set_clauses: Vec<UpdateSetClause> = Vec::with_capacity(sets.len());
 
     for ast::Set { col_names, expr } in sets {
-        let values = split_update_set_values(expr, col_names.len())?;
+        let values = split_update_set_values(expr, col_names.len(), &*resolver.catalog.dialect)?;
 
         for (col_name, mut expr) in col_names.into_iter().zip(values) {
             let ident = rules.key(col_name.as_str());

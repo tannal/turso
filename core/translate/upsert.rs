@@ -448,7 +448,9 @@ pub(super) fn bind_do_update(
                 connection,
             )
         })?;
-        resolver.typing.assign_set_values(set, &tables)?;
+        resolver
+            .typing
+            .assign_set_values(set, &tables, &*resolver.catalog.dialect)?;
     }
     // SQLite binds the WHERE after the SET values.
     let where_scope = BindScope {
@@ -1704,7 +1706,11 @@ fn collect_set_clauses_for_upsert(
     let mut out: Vec<(usize, Box<ast::Expr>)> = vec![];
 
     for set in set_items {
-        let values = split_update_set_values(set.expr.clone(), set.col_names.len())?;
+        let values = split_update_set_values(
+            set.expr.clone(),
+            set.col_names.len(),
+            &*resolver.catalog.dialect,
+        )?;
         for (cn, mut e) in set.col_names.iter().zip(values) {
             let ident = normalize_ident(resolver.schema().ident_rules(), cn.as_str());
             let idx = match lookup.get(&ident) {
