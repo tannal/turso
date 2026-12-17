@@ -1,0 +1,278 @@
+@database :memory:
+
+# `UPDATE t SET (a, b) = (SELECT x, y ..)` sets several columns from one
+# subquery. Each column of the subquery is converted to the type of its
+# target column.
+
+setup targets_and_sources {
+    CREATE TABLE t (id int, a int, b text);
+    CREATE TABLE src (id int, x int, y text);
+    INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c');
+    INSERT INTO src VALUES (1, 10, 'x'), (2, 20, 'y');
+}
+
+@setup targets_and_sources
+test set-columns-from-a-subquery {
+    UPDATE t SET (a, b) = (SELECT 7, 'z');
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|7|z
+    2|7|z
+    3|7|z
+}
+
+# A correlated subquery runs for each row, and a subquery with no row sets
+# the columns to NULL.
+@setup targets_and_sources
+test set-columns-from-a-correlated-subquery {
+    UPDATE t SET (a, b) = (SELECT x, y FROM src WHERE src.id = t.id);
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|10|x
+    2|20|y
+    3||
+}
+
+# PostgreSQL runs a subquery that reads no column of the updated row once,
+# and a correlated one for each row.
+test set-columns-runs-a-subquery-once-or-for-each-row {
+    CREATE TABLE t (id int, a int, b text);
+    INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c');
+    CREATE SEQUENCE s;
+    UPDATE t SET (a, b) = (SELECT nextval('s'), 'q');
+    SELECT * FROM t ORDER BY id;
+    UPDATE t SET (a, b) = (SELECT nextval('s') + 0 * t.id, 'q');
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|1|q
+    2|1|q
+    3|1|q
+    1|2|q
+    2|3|q
+    3|4|q
+}
+
+@setup targets_and_sources
+test set-columns-with-other-assignments-and-returning {
+    UPDATE t SET id = id + 100, (a, b) = (SELECT x * 2, y || y FROM src WHERE src.id = t.id)
+        WHERE id < 3 RETURNING *;
+}
+expect {
+    101|20|xx
+    102|40|yy
+}
+
+test set-columns-updates-an-index-on-the-columns {
+    CREATE TABLE t (id int, a int, b text);
+    CREATE INDEX t_a_b ON t (a, b);
+    INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b');
+    UPDATE t SET (a, b) = (SELECT 9, 'i') WHERE id = 2;
+    SELECT id FROM t WHERE a = 9 AND b = 'i';
+    SELECT id FROM t WHERE a = 2 AND b = 'b';
+}
+expect {
+    2
+}
+
+@setup targets_and_sources
+test set-columns-converts-each-value-to-its-column {
+    UPDATE t SET (a, b) = (SELECT 1.6, 42) WHERE id = 1;
+    SELECT * FROM t WHERE id = 1;
+}
+expect {
+    1|2|42
+}
+
+@setup targets_and_sources
+test set-columns-with-update-from {
+    UPDATE t SET (a, b) = (SELECT src.x + 1, 'f') FROM src WHERE src.id = t.id;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|11|f
+    2|21|f
+    3|3|c
+}
+
+@setup targets_and_sources
+test set-columns-from-row-and-default {
+    UPDATE t SET (a, b) = ROW(5, 'r') WHERE id = 1;
+    UPDATE t SET (a, b) = (6, 's') WHERE id = 2;
+    UPDATE t SET (a, b) = (DEFAULT, 'd') WHERE id = 3;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|5|r
+    2|6|s
+    3||d
+}
+
+test set-columns-in-on-conflict-do-update {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 1, 'a');
+    INSERT INTO t VALUES (1, 0, 'z') ON CONFLICT (id)
+        DO UPDATE SET (a, b) = (SELECT excluded.a + 5, t.b || excluded.b);
+    SELECT * FROM t;
+}
+expect {
+    1|5|az
+}
+
+@setup targets_and_sources
+test set-columns-from-a-subquery-of-two-rows {
+    UPDATE t SET (a, b) = (SELECT x, y FROM src);
+}
+@sqlstate 21000
+expect error {
+    more than one row returned by a subquery used as an expression
+}
+
+@setup targets_and_sources
+test set-columns-from-a-subquery-of-too-many-columns {
+    UPDATE t SET (a, b) = (SELECT 1, 'a', 2);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+@setup targets_and_sources
+test set-columns-from-a-subquery-of-too-few-columns {
+    UPDATE t SET (a, b) = (SELECT 1);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+@setup targets_and_sources
+test set-columns-from-a-row-of-too-many-values {
+    UPDATE t SET (a, b) = (1, 'a', 2);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+test set-columns-in-on-conflict-with-too-many-columns {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 0, 'z') ON CONFLICT (id) DO UPDATE SET (a, b) = (SELECT 1, 2, 3);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+@setup targets_and_sources
+test set-columns-from-a-subquery-of-the-wrong-type {
+    UPDATE t SET (a, b) = (SELECT 'x', 'q');
+}
+@sqlstate 42804
+expect error {
+    column "a" is of type integer but expression is of type text
+}
+
+test set-columns-in-on-conflict-from-a-correlated-subquery {
+    CREATE TABLE ct (id int PRIMARY KEY, a int, b text);
+    CREATE TABLE cu (k int, x bigint, y text);
+    INSERT INTO ct VALUES (1, 0, 'z');
+    INSERT INTO cu VALUES (1, 10, 'p'), (2, 20, 'q');
+    INSERT INTO ct VALUES (1, 5, 'n') ON CONFLICT (id)
+        DO UPDATE SET (a, b) = (SELECT x + excluded.a, y || ct.b FROM cu WHERE cu.k = ct.id)
+        RETURNING id, a, b;
+}
+expect {
+    1|15|pz
+}
+
+# A subquery in ROW(..) is one value, so it has one column.
+@setup targets_and_sources
+test set-columns-from-a-row-of-one-subquery-with-two-columns {
+    UPDATE t SET (a, b) = ROW((SELECT 1, 'z'));
+}
+@sqlstate 42601
+expect error {
+    subquery must return only one column
+}
+
+test set-columns-from-a-row-of-one-subquery-with-two-columns-in-on-conflict {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 0, 'z') ON CONFLICT (id) DO UPDATE SET (a, b) = ROW((SELECT 1, 'z'));
+}
+@sqlstate 42601
+expect error {
+    subquery must return only one column
+}
+
+@setup targets_and_sources
+test set-one-listed-column-from-a-row-of-one-subquery-with-two-columns {
+    UPDATE t SET (a) = ROW((SELECT 1, 2));
+}
+@sqlstate 42601
+expect error {
+    subquery must return only one column
+}
+
+test set-one-listed-column-from-a-row-of-one-subquery-with-two-columns-in-on-conflict {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 0, 'z') ON CONFLICT (id) DO UPDATE SET (a) = ROW((SELECT 1, 2));
+}
+@sqlstate 42601
+expect error {
+    subquery must return only one column
+}
+
+@setup targets_and_sources
+test set-one-column-from-a-subquery-with-two-columns {
+    UPDATE t SET a = (SELECT 1, 2);
+}
+@sqlstate 42601
+expect error {
+    subquery must return only one column
+}
+
+test set-one-column-from-a-subquery-with-two-columns-in-on-conflict {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 0, 'z') ON CONFLICT (id) DO UPDATE SET a = (SELECT 1, 2);
+}
+@sqlstate 42601
+expect error {
+    subquery must return only one column
+}
+
+@setup targets_and_sources
+test set-one-listed-column-from-a-subquery-with-two-columns {
+    UPDATE t SET (a) = (SELECT 1, 2);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+test set-one-listed-column-from-a-subquery-with-two-columns-in-on-conflict {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 0, 'z') ON CONFLICT (id) DO UPDATE SET (a) = (SELECT 1, 2);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+test set-columns-from-a-subquery-in-two-pairs-of-parentheses {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 0, 'a');
+    UPDATE t SET (a, b) = ((SELECT 1, 'z'));
+    SELECT * FROM t;
+    INSERT INTO t VALUES (1, 0, 'a') ON CONFLICT (id) DO UPDATE SET (a, b) = ((SELECT 2, 'y'));
+    SELECT * FROM t;
+    UPDATE t SET a = (SELECT 3), (b) = ROW((SELECT 'x'));
+    SELECT * FROM t;
+}
+expect {
+    1|1|z
+    1|2|y
+    1|3|x
+}
