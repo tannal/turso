@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::cell::{RefCell, RefMut};
 
-use turso_core::dialect::WindowPartition;
+use turso_core::dialect::{WindowFrame, WindowPartition};
 use turso_core::{Register, Result, Value};
 use turso_pg_catalog::{Oid, PgProc};
 
@@ -71,28 +71,68 @@ pub(crate) type Internal = Option<Box<dyn Any + Send>>;
 /// PostgreSQL's `WindowObject`: what a window function reads of its window.
 /// The methods are named after the `WinGet` functions. There is no `WinSetMarkPosition`: it
 /// only lets PostgreSQL free rows before the mark, and core keeps the whole partition.
+/// PostgreSQL gives every function the partition, the frame and the memory. Core gives either
+/// the partition and the memory or the frame ([crate::functions::window_function_reads_frame]),
+/// and a method for the other part panics.
 #[derive(Clone, Copy)]
 pub(crate) struct WindowObject<'a> {
-    partition: &'a dyn WindowPartition,
-    local_memory: &'a RefCell<Internal>,
+    rows: WindowRows<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum WindowRows<'a> {
+    Partition {
+        partition: &'a dyn WindowPartition,
+        local_memory: &'a RefCell<Internal>,
+    },
+    Frame(&'a dyn WindowFrame),
+}
+
+/// Where a `WinGetFuncArgInPartition` or `WinGetFuncArgInFrame` position counts from:
+/// `WINDOW_SEEK_CURRENT`, `WINDOW_SEEK_HEAD` or `WINDOW_SEEK_TAIL`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowSeek {
+    Current,
+    Head,
+    Tail,
 }
 
 impl<'a> WindowObject<'a> {
-    /// `local_memory` is None before the function's first call in the partition.
-    pub(crate) fn new(
+    /// A window object for a function that reads `partition`. `local_memory` is None before the
+    /// function's first call in the partition.
+    pub(crate) fn of_partition(
         partition: &'a dyn WindowPartition,
         local_memory: &'a RefCell<Internal>,
     ) -> Self {
         Self {
-            partition,
-            local_memory,
+            rows: WindowRows::Partition {
+                partition,
+                local_memory,
+            },
+        }
+    }
+
+    /// A window object for a function that reads the current row's frame.
+    pub(crate) fn of_frame(frame: &'a dyn WindowFrame) -> Self {
+        Self {
+            rows: WindowRows::Frame(frame),
+        }
+    }
+
+    fn partition(&self) -> &'a dyn WindowPartition {
+        match self.rows {
+            WindowRows::Partition { partition, .. } => partition,
+            WindowRows::Frame(_) => panic!("the window function reads its frame"),
         }
     }
 
     /// `WinGetPartitionLocalMemory`: what the function keeps between its calls in a partition.
     /// The first call gets `T::default()`, as the C function gets zeroed memory.
     pub(super) fn partition_local_memory<T: Any + Send + Default>(&self) -> RefMut<'a, T> {
-        RefMut::map(self.local_memory.borrow_mut(), |memory| {
+        let WindowRows::Partition { local_memory, .. } = self.rows else {
+            panic!("the window function reads its frame");
+        };
+        RefMut::map(local_memory.borrow_mut(), |memory| {
             memory
                 .get_or_insert_with(|| Box::new(T::default()))
                 .downcast_mut::<T>()
@@ -102,22 +142,69 @@ impl<'a> WindowObject<'a> {
 
     /// `WinGetCurrentPosition`: the current row's position in its partition, from 0.
     pub(super) fn current_position(&self) -> i64 {
-        self.partition.current_position()
+        self.partition().current_position()
     }
 
     /// `WinGetPartitionRowCount`.
     pub(super) fn partition_row_count(&self) -> i64 {
-        self.partition.row_count()
+        self.partition().row_count()
     }
 
     /// `WinRowsArePeers`: true when the two rows are equal in every ORDER BY key.
     pub(super) fn rows_are_peers(&self, pos1: i64, pos2: i64) -> bool {
-        self.partition.rows_are_peers(pos1, pos2)
+        self.partition().rows_are_peers(pos1, pos2)
     }
 
     /// `WinGetFuncArgCurrent`: argument `argno` for the current row.
     pub(super) fn func_arg_current(&self, argno: usize) -> &'a Value {
-        self.partition.argument(argno)
+        match self.rows {
+            WindowRows::Partition { partition, .. } => partition.argument(argno),
+            WindowRows::Frame(frame) => frame.argument(argno),
+        }
+    }
+
+    /// `WinGetFuncArgInPartition`: argument `argno` for the partition row `relpos` rows after
+    /// `seektype`. None when there is no such row (`isout`), as for `lag(x)` on the first row.
+    pub(super) fn func_arg_in_partition(
+        &self,
+        argno: usize,
+        relpos: i32,
+        seektype: WindowSeek,
+    ) -> Option<&'a Value> {
+        let partition = self.partition();
+        let relpos = i64::from(relpos);
+        let abs_pos = match seektype {
+            WindowSeek::Current => partition.current_position() + relpos,
+            WindowSeek::Head => relpos,
+            WindowSeek::Tail => partition.row_count() - 1 + relpos,
+        };
+        partition.argument_at(argno, abs_pos)
+    }
+
+    /// `WinGetFuncArgInFrame`: argument `argno` for the frame row `relpos` rows after
+    /// `seektype`. None when there is no such row (`isout`). Core already leaves out the rows
+    /// that EXCLUDE removes, so this does not skip them.
+    pub(super) fn func_arg_in_frame(
+        &self,
+        argno: usize,
+        relpos: i32,
+        seektype: WindowSeek,
+    ) -> Option<&'a Value> {
+        let WindowRows::Frame(frame) = self.rows else {
+            panic!("the window function reads its partition");
+        };
+        let relpos = i64::from(relpos);
+        match seektype {
+            WindowSeek::Current => {
+                panic!("WINDOW_SEEK_CURRENT is not supported for WinGetFuncArgInFrame")
+            }
+            // A position before the frame's first row.
+            WindowSeek::Head if relpos < 0 => None,
+            WindowSeek::Head => frame.argument_at(argno, relpos),
+            // A position after the frame's last row.
+            WindowSeek::Tail if relpos > 0 => None,
+            WindowSeek::Tail => frame.argument_at(argno, frame.row_count() - 1 + relpos),
+        }
     }
 }
 

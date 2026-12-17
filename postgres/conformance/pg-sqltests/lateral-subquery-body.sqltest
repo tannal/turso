@@ -89,7 +89,6 @@ expect {
 }
 
 @setup data
-@compat-gap "syntax:window-function"
 test window-lag-inside-lateral {
     SELECT t1.a, s.c, s.prev FROM t1, LATERAL (SELECT c, lag(c) OVER (ORDER BY c) AS prev FROM t2 WHERE t2.a = t1.a) AS s ORDER BY 1, 2;
 }
@@ -100,8 +99,4 @@ expect {
     2|30|25
     3|40|
     3|40|40
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function lag\(anyelement\) is not supported
 }

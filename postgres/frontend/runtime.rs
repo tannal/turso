@@ -30,8 +30,8 @@ use crate::namespace::acl::UsageCheck;
 use crate::typing::{Oid, TyperState};
 use turso_core::dialect::{
     AggregateState, CallContext, CallSite, DialectAggFunc, DialectArrayOps, DialectCompareFunc,
-    DialectScalarFunc, DialectTableFunc, DialectWindowFunc, IoCoercion, NodeOp,
-    PartitionWindowFunc, TableFuncRows, WindowPartition, WindowState,
+    DialectScalarFunc, DialectTableFunc, DialectWindowFunc, FrameWindowFunc, IoCoercion, NodeOp,
+    PartitionWindowFunc, TableFuncRows, WindowFrame, WindowPartition, WindowState,
 };
 use turso_core::{ast, Connection, IOResult, LimboError, Register, Result, Value, ValueRef};
 use turso_pg_catalog::{PgAggregate, PgProc, PgType};
@@ -168,9 +168,7 @@ pub(crate) fn code_of(catalog: &PgCatalog, function: Oid) -> Result<Code> {
     };
     match row.prokind {
         'a' => aggregate_code_of(row),
-        // FIXME(pg-window): the window object gives a function its position, the peers and the
-        // current row's arguments. lag, lead, first_value, last_value and nth_value also read
-        // other rows or the frame, so they have no port.
+        // A window function reads its rows from core's window object ([window_func]).
         'w' => match crate::functions::port(function) {
             Some(port @ PortFn::Scalar(_)) => Ok(Code::Port(row, port)),
             _ => Err(not_supported_function(row)),
@@ -620,10 +618,14 @@ pub(crate) fn window_func(typer: &PgTyper, function: ast::FunctionId) -> Result<
         .expect("a window function that has an implementation has a pg_proc row");
     let port = crate::functions::implementation(function.0)
         .expect("a window function that has an implementation has a port");
-    Ok(DialectWindowFunc::Partition(Arc::new(PgWindowCode {
-        row,
-        port,
-    })))
+    let func = Arc::new(PgWindowCode { row, port });
+    Ok(
+        if crate::functions::window_function_reads_frame(row.prosrc) {
+            DialectWindowFunc::Frame(func)
+        } else {
+            DialectWindowFunc::Partition(func)
+        },
+    )
 }
 
 /// A PostgreSQL window function that has a port, such as `rank()`.
@@ -648,6 +650,15 @@ impl PartitionWindowFunc for PgWindowCode {
             site: site_of(context.site),
             local_memory: Mutex::new(None),
         }))
+    }
+}
+
+impl FrameWindowFunc for PgWindowCode {
+    /// Port of `eval_windowfunction` (nodeWindowAgg.c) for a function that reads its frame.
+    fn value(&self, context: &CallContext<'_>, frame: &dyn WindowFrame) -> Result<Value> {
+        let session = ConnectionSession::of_call(context)?;
+        let site = site_of(context.site);
+        (self.port)(&Call::new(&site, &session, &[]).in_window(WindowObject::of_frame(frame)))
     }
 }
 
@@ -679,7 +690,7 @@ impl WindowState for PgWindowState {
     ) -> Result<Value> {
         let session = ConnectionSession::of_call(context)?;
         let local_memory = RefCell::new(self.local_memory.get_mut().unwrap().take());
-        let window = WindowObject::new(partition, &local_memory);
+        let window = WindowObject::of_partition(partition, &local_memory);
         let result = (self.port)(&Call::new(&self.site, &session, &[]).in_window(window));
         *self.local_memory.get_mut().unwrap() = local_memory.into_inner();
         result

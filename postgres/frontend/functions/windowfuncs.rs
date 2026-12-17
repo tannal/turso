@@ -5,8 +5,10 @@
 
 use turso_core::{Result, Value};
 
-use crate::functions::error::{ereport, ERRCODE_INVALID_ARGUMENT_FOR_NTILE};
-use crate::functions::{datum, ports, Call, Port, WindowObject};
+use crate::functions::error::{
+    ereport, ERRCODE_INVALID_ARGUMENT_FOR_NTH_VALUE, ERRCODE_INVALID_ARGUMENT_FOR_NTILE,
+};
+use crate::functions::{datum, ports, Call, Port, WindowObject, WindowSeek};
 
 pub(super) const PORTS: &[Port] = ports![
     window_row_number,
@@ -15,7 +17,29 @@ pub(super) const PORTS: &[Port] = ports![
     window_percent_rank,
     window_cume_dist,
     window_ntile,
+    window_lag,
+    window_lag_with_offset,
+    window_lag_with_offset_and_default,
+    window_lead,
+    window_lead_with_offset,
+    window_lead_with_offset_and_default,
+    window_first_value,
+    window_last_value,
+    window_nth_value,
 ];
+
+/// True when the window function with C symbol `symbol` reads its frame and no partition row.
+///
+/// FIXME(pg-window): this hand-codes which part of the window object each C function reads.
+/// Only window_first_value, window_last_value and window_nth_value call WinGetFuncArgInFrame,
+/// and they read nothing else but WinGetFuncArgCurrent. A core window object with both the
+/// partition and the frame, as PostgreSQL has, would replace this list.
+pub(crate) fn window_function_reads_frame(symbol: &str) -> bool {
+    matches!(
+        symbol,
+        "window_first_value" | "window_last_value" | "window_nth_value"
+    )
+}
 
 /// `rank_context`: what the rank functions keep for a partition.
 #[derive(Default)]
@@ -176,4 +200,101 @@ fn window_ntile(call: &Call<'_>) -> Result<Value> {
         context.rows_per_bucket = 1;
     }
     Ok(datum::int32(context.ntile))
+}
+
+/// `leadlag_common`: the shared code of lag and lead. `forward` is true for lead.
+fn leadlag_common(
+    call: &Call<'_>,
+    forward: bool,
+    withoffset: bool,
+    withdefault: bool,
+) -> Result<Value> {
+    let winobj = call.window_object();
+    let offset = if withoffset {
+        let offset = winobj.func_arg_current(1);
+        if matches!(offset, Value::Null) {
+            return Ok(Value::Null);
+        }
+        datum::get_int32(offset)
+    } else {
+        1
+    };
+    // C negates the int32 offset, which wraps for the lowest value.
+    let relpos = if forward {
+        offset
+    } else {
+        offset.wrapping_neg()
+    };
+    let result = match winobj.func_arg_in_partition(0, relpos, WindowSeek::Current) {
+        Some(result) => result,
+        // The target row is out of the partition: supply the default value
+        // if the call has one. Otherwise the result stays NULL.
+        None if withdefault => winobj.func_arg_current(2),
+        None => &Value::Null,
+    };
+    Ok(result.clone())
+}
+
+/// `lag(anyelement)`: the argument for the row before the current row.
+fn window_lag(call: &Call<'_>) -> Result<Value> {
+    leadlag_common(call, false, false, false)
+}
+
+/// `lag(anyelement, int4)`: the argument for the row `offset` rows before the current row.
+fn window_lag_with_offset(call: &Call<'_>) -> Result<Value> {
+    leadlag_common(call, false, true, false)
+}
+
+/// `lag(anycompatible, int4, anycompatible)`: as `lag(anyelement, int4)`, but returns the
+/// default when that row is outside the partition.
+fn window_lag_with_offset_and_default(call: &Call<'_>) -> Result<Value> {
+    leadlag_common(call, false, true, true)
+}
+
+/// `lead(anyelement)`: the argument for the row after the current row.
+fn window_lead(call: &Call<'_>) -> Result<Value> {
+    leadlag_common(call, true, false, false)
+}
+
+/// `lead(anyelement, int4)`: the argument for the row `offset` rows after the current row.
+fn window_lead_with_offset(call: &Call<'_>) -> Result<Value> {
+    leadlag_common(call, true, true, false)
+}
+
+/// `lead(anycompatible, int4, anycompatible)`: as `lead(anyelement, int4)`, but returns the
+/// default when that row is outside the partition.
+fn window_lead_with_offset_and_default(call: &Call<'_>) -> Result<Value> {
+    leadlag_common(call, true, true, true)
+}
+
+/// `first_value(anyelement)`: the argument for the frame's first row.
+fn window_first_value(call: &Call<'_>) -> Result<Value> {
+    let winobj = call.window_object();
+    let result = winobj.func_arg_in_frame(0, 0, WindowSeek::Head);
+    Ok(result.cloned().unwrap_or(Value::Null))
+}
+
+/// `last_value(anyelement)`: the argument for the frame's last row.
+fn window_last_value(call: &Call<'_>) -> Result<Value> {
+    let winobj = call.window_object();
+    let result = winobj.func_arg_in_frame(0, 0, WindowSeek::Tail);
+    Ok(result.cloned().unwrap_or(Value::Null))
+}
+
+/// `nth_value(anyelement, int4)`: the argument for the frame's n-th row, from 1.
+fn window_nth_value(call: &Call<'_>) -> Result<Value> {
+    let winobj = call.window_object();
+    let nth = winobj.func_arg_current(1);
+    if matches!(nth, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let nth = datum::get_int32(nth);
+    if nth <= 0 {
+        return Err(ereport(
+            ERRCODE_INVALID_ARGUMENT_FOR_NTH_VALUE,
+            "argument of nth_value must be greater than zero",
+        ));
+    }
+    let result = winobj.func_arg_in_frame(0, nth - 1, WindowSeek::Head);
+    Ok(result.cloned().unwrap_or(Value::Null))
 }

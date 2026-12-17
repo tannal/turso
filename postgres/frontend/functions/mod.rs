@@ -93,11 +93,12 @@ use turso_core::{ast, Connection, Register, Result, Value};
 use turso_pg_catalog::{Oid, PgProc};
 
 pub(crate) use call::{
-    oid_function_call, Call, Internal, ResultColumn, Site, WindowObject, INVALID_OID,
+    oid_function_call, Call, Internal, ResultColumn, Site, WindowObject, WindowSeek, INVALID_OID,
 };
 pub(crate) use session::{
     CatalogLookup, EnumLabel, EnumType, FixedSession, ProcDescription, Session,
 };
+pub(crate) use windowfuncs::window_function_reads_frame;
 
 /// A port of a C function that returns one value.
 pub(crate) type PgFunction = fn(&Call<'_>) -> Result<Value>;

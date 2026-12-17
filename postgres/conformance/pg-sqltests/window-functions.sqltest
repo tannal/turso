@@ -413,7 +413,6 @@ expect {
 }
 
 @setup rows
-@compat-gap "syntax:window-function"
 test window-last-value-and-nth-value {
     SELECT a, b, last_value(b) OVER (ORDER BY a, b), nth_value(a, 2) OVER (ORDER BY a, b) FROM wf ORDER BY a, b;
 }
@@ -427,13 +426,8 @@ expect {
     9|9|9|2
     |9|9|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    function last_value\(anyelement\) is not supported
-}
 
 @setup rows
-@compat-gap "syntax:window-function"
 test window-lead-with-an-offset {
     SELECT a, b, lead(a, 2) OVER (ORDER BY a, b) FROM wf ORDER BY a, b;
 }
@@ -446,8 +440,4 @@ expect {
     5|8|
     9|9|
     |9|
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function lead\(anyelement, integer\) is not supported
 }
