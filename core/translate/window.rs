@@ -2425,7 +2425,7 @@ fn emit_window_agg_final(
             &func.func,
             AccumulatorFunc::Window(WindowFunc::Lag | WindowFunc::Lead)
         );
-        if always_lookup || (positional && !finalize) {
+        if always_lookup || (positional && !finalize) || reads_frame_rows(&func.func) {
             continue;
         }
         let acc_reg = registers.acc_start + i;
@@ -3414,18 +3414,31 @@ fn emit_function_step(
                 });
             }
             AccumulatorFunc::DialectWindow(call) => {
-                // The step reads the row's ORDER BY keys, to find its peers, then the arguments.
-                let peer_keys =
-                    build_order_by_key_info(window, &plan.table_references, &t_ctx.resolver)?;
-                let row_start = program.alloc_registers(peer_keys.len() + args.len());
-                emit_order_by_keys(program, window, read_csr, row_start);
-                if let Some(base) = arg_load_start {
-                    program.emit_insn(Insn::Copy {
-                        src_reg: base,
-                        dst_reg: row_start + peer_keys.len(),
-                        extra_amount: args.len() - 1,
-                    });
-                }
+                let (row_start, peer_keys) = match &call.func {
+                    crate::dialect::DialectWindowFunc::Partition(_) => {
+                        // The step reads the row's ORDER BY keys, to find its peers, then the
+                        // arguments.
+                        let peer_keys = build_order_by_key_info(
+                            window,
+                            &plan.table_references,
+                            &t_ctx.resolver,
+                        )?;
+                        let row_start = program.alloc_registers(peer_keys.len() + args.len());
+                        emit_order_by_keys(program, window, read_csr, row_start);
+                        if let Some(base) = arg_load_start {
+                            program.emit_insn(Insn::Copy {
+                                src_reg: base,
+                                dst_reg: row_start + peer_keys.len(),
+                                extra_amount: args.len() - 1,
+                            });
+                        }
+                        (row_start, peer_keys)
+                    }
+                    // The step reads only the row's arguments.
+                    crate::dialect::DialectWindowFunc::Frame(_) => {
+                        (arg_load_start.unwrap_or(0), Vec::new())
+                    }
+                };
                 program.emit_insn(Insn::AggStep {
                     data: Box::new(AggStepData {
                         acc_reg,
@@ -3436,6 +3449,7 @@ fn emit_function_step(
                                 site: call.site.clone(),
                                 func: call.func.clone(),
                                 peer_keys,
+                                current_row: None,
                             },
                         )),
                         collation: CollationSeq::BINARY,
@@ -3981,6 +3995,7 @@ fn emit_return_one_row(
         emit_first_value_nth_value_lookup(program, t_ctx, plan)?;
         emit_lag_lead_lookup(program, t_ctx, plan)?;
     }
+    emit_frame_function_values(program, t_ctx, plan);
 
     // The select-result / sorter-insert code is a shared subroutine —
     // RETURN_ROW is emitted at several sites (streaming step + flush
@@ -3994,6 +4009,60 @@ fn emit_return_one_row(
     });
 
     Ok(())
+}
+
+/// Emits the value of each dialect window function that reads the current row's frame
+/// ([crate::dialect::DialectWindowFunc::Frame]). Such a function also reads the current row's
+/// arguments, as `nth_value(x, n)` reads n, so the instruction gets them from `csr_current`.
+fn emit_frame_function_values(
+    program: &mut ProgramBuilder,
+    t_ctx: &TranslateCtx,
+    plan: &SelectPlan,
+) {
+    let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
+    let window = plan.window.as_ref().expect("missing window");
+    for (i, func) in window.functions.iter().enumerate() {
+        let AccumulatorFunc::DialectWindow(call) = &func.func else {
+            continue;
+        };
+        if !matches!(call.func, crate::dialect::DialectWindowFunc::Frame(_)) {
+            continue;
+        }
+        let args = window_call_arguments(func.current_expr());
+        let current_row = program.alloc_registers(args.len());
+        for (j, arg) in args.iter().enumerate() {
+            let Expr::Column { column, .. } = arg else {
+                unreachable!("an argument of a typed window call is a buffer column, got {arg:?}");
+            };
+            program.emit_insn(Insn::Column {
+                cursor_id: meta.cursors.csr_current,
+                column: *column,
+                dest: current_row + j,
+                default: None,
+            });
+        }
+        program.emit_insn(Insn::AggValue {
+            acc_reg: meta.registers.acc_start + i,
+            dest_reg: meta.registers.acc_result_start + i,
+            func: AccumulatorFunc::DialectWindow(Arc::new(crate::dialect::DialectWindowCall {
+                site: call.site.clone(),
+                func: call.func.clone(),
+                peer_keys: Vec::new(),
+                current_row: Some(current_row),
+            })),
+            collation: None,
+        });
+    }
+}
+
+/// True for a dialect window function that reads the current row's frame. The window computes
+/// its value when it returns the row.
+fn reads_frame_rows(func: &AccumulatorFunc) -> bool {
+    matches!(
+        func,
+        AccumulatorFunc::DialectWindow(call)
+            if matches!(call.func, crate::dialect::DialectWindowFunc::Frame(_))
+    )
 }
 
 /// Emit the single row-output subroutine that every RETURN_ROW site calls:

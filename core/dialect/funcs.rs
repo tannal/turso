@@ -92,9 +92,21 @@ pub trait AggregateState: Debug + Send + Sync {
 pub type TableFuncRows = Box<dyn Iterator<Item = Result<IOResult<Vec<Value>>>> + Send>;
 
 /// A dialect window function, such as PostgreSQL's `rank()` (a pg_proc row with prokind `w`).
-/// Core keeps the partitions, the row order and the peers. The dialect computes the value.
-/// The function cannot read its window's frame, so core can compute it over any frame.
-pub trait DialectWindowFunc: Debug + Send + Sync {
+/// Core keeps the partitions, the row order, the peers (rows that are equal in the window's
+/// ORDER BY) and the frames. The dialect computes the value. Core copies only the rows that
+/// the variant reads.
+#[derive(Debug, Clone)]
+pub enum DialectWindowFunc {
+    /// A partition function: it reads any row of its partition and ignores the frame.
+    /// Example: `lag(x)` reads the row before the current row, whatever the frame is.
+    Partition(Arc<dyn PartitionWindowFunc>),
+    /// A frame function: it reads the rows of the current row's frame.
+    /// Example: `first_value(x) OVER (ORDER BY a ROWS 1 PRECEDING)` reads the row before.
+    Frame(Arc<dyn FrameWindowFunc>),
+}
+
+/// A window function that reads rows of its partition ([DialectWindowFunc::Partition]).
+pub trait PartitionWindowFunc: Debug + Send + Sync {
     /// Creates the state for a new partition, before its first row.
     fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn WindowState>>;
 }
@@ -110,8 +122,8 @@ pub trait WindowState: Debug + Send + Sync {
     ) -> Result<Value>;
 }
 
-/// The rows of a partition as a window function reads them (PostgreSQL's WindowObject).
-/// Core implements it.
+/// The rows of a partition as a window function reads them (PostgreSQL's WindowObject without
+/// its frame). Core implements it.
 pub trait WindowPartition {
     /// The current row's position in the partition, from 0.
     fn current_position(&self) -> i64;
@@ -124,6 +136,31 @@ pub trait WindowPartition {
 
     /// Argument `index` of the call for the current row, in its type's stored form.
     fn argument(&self, index: usize) -> &Value;
+
+    /// Argument `index` for the row at `position`, from 0. None when the partition has no row
+    /// there, as for `lag(x)` on the first row.
+    fn argument_at(&self, index: usize, position: i64) -> Option<&Value>;
+}
+
+/// A frame function ([DialectWindowFunc::Frame]). It has no state between two rows, so core
+/// can give it a new copy of the frame for each row.
+pub trait FrameWindowFunc: Debug + Send + Sync {
+    /// Returns the value for the current row, whose frame is `frame`.
+    fn value(&self, context: &CallContext<'_>, frame: &dyn WindowFrame) -> Result<Value>;
+}
+
+/// The frame of the current row as a window function reads it (PostgreSQL's WindowObject
+/// without its partition). Core implements it. The rows are in the window's order, without the
+/// rows that EXCLUDE removes.
+pub trait WindowFrame {
+    /// Argument `index` for the current row, which can be outside its frame.
+    fn argument(&self, index: usize) -> &Value;
+
+    fn row_count(&self) -> i64;
+
+    /// Argument `index` for the row at `position`, from 0 at the frame start. None when the
+    /// frame has no row there, as for `nth_value(x, 5)` in a frame of 3 rows.
+    fn argument_at(&self, index: usize, position: i64) -> Option<&Value>;
 }
 
 /// A function that returns rows, such as `generate_series(1, 3)`.
@@ -342,10 +379,14 @@ impl PartialEq for DialectAggregateState {
 #[derive(Debug)]
 pub struct DialectWindowCall {
     pub site: CallSite,
-    pub func: Arc<dyn DialectWindowFunc>,
+    pub func: DialectWindowFunc,
     /// The sort order and collation of each ORDER BY key, which core uses to find peers. The
-    /// emitter fills it in only in the AggStep instruction.
+    /// emitter fills it in only in the AggStep instruction of a partition function.
     pub(crate) peer_keys: Vec<KeyInfo>,
+    /// The first register of the call's arguments for the window's current row. The emitter
+    /// fills it in for the instruction that reads a frame function's value. The plan's call has
+    /// none.
+    pub(crate) current_row: Option<usize>,
 }
 
 /// The rows of one partition that a partition function reads, and the function's state.
@@ -367,22 +408,22 @@ struct PartitionRows {
     peer_groups: Vec<i64>,
     /// The ORDER BY keys of the last row.
     last_keys: Vec<Value>,
-    /// The call's arguments for each row, one row after the other.
-    arguments: Vec<Value>,
+    /// The call's arguments for each row.
+    arguments: DialectWindowFrame,
     argument_count: usize,
     /// The current row's position. -1 before the first value.
     position: i64,
 }
 
 impl DialectWindowPartition {
-    pub(crate) fn start(call: &DialectWindowCall, context: &CallContext<'_>) -> Result<Self> {
+    pub(crate) fn start(func: &dyn PartitionWindowFunc, context: &CallContext<'_>) -> Result<Self> {
         Ok(Self {
-            state: call.func.start(context)?,
+            state: func.start(context)?,
             rows: PartitionRows {
                 peer_groups: Vec::new(),
                 last_keys: Vec::new(),
-                arguments: Vec::new(),
-                argument_count: call.site.arguments.len(),
+                arguments: DialectWindowFrame::default(),
+                argument_count: context.site.arguments.len(),
                 position: -1,
             },
         })
@@ -409,11 +450,7 @@ impl DialectWindowPartition {
         rows.peer_groups.push(group);
         rows.last_keys.clear();
         rows.last_keys.extend(keys.cloned());
-        rows.arguments.extend(
-            arguments
-                .iter()
-                .map(|argument| argument.get_value().clone()),
-        );
+        rows.arguments.add_row(arguments);
         Ok(())
     }
 
@@ -441,7 +478,7 @@ impl WindowPartition for PartitionRows {
     }
 
     fn row_count(&self) -> i64 {
-        self.peer_groups.len() as i64
+        self.arguments.row_count
     }
 
     fn rows_are_peers(&self, first: i64, second: i64) -> bool {
@@ -449,8 +486,90 @@ impl WindowPartition for PartitionRows {
     }
 
     fn argument(&self, index: usize) -> &Value {
-        assert!(index < self.argument_count);
-        &self.arguments[self.position as usize * self.argument_count + index]
+        self.argument_at(index, self.position)
+            .expect("the current row is a row of the partition")
+    }
+
+    fn argument_at(&self, index: usize, position: i64) -> Option<&Value> {
+        self.arguments
+            .argument_at(index, self.argument_count, position)
+    }
+}
+
+/// The rows of one row's frame that a frame function reads ([DialectWindowFunc::Frame]).
+/// The call's accumulator register holds it. It has the call's arguments for each row that
+/// core added to the frame, one row after the other, and no frame rules of its own.
+/// [PartitionRows] keeps the arguments of a partition in one too.
+///
+/// FIXME(pg-window-spill): this copy is in memory, for the reason that [DialectWindowPartition]
+/// gives.
+#[derive(Debug, Default)]
+pub struct DialectWindowFrame {
+    arguments: Vec<Value>,
+    row_count: i64,
+}
+
+impl DialectWindowFrame {
+    /// Adds the next row.
+    pub(crate) fn add_row(&mut self, arguments: &[Register]) {
+        self.row_count += 1;
+        self.arguments.extend(
+            arguments
+                .iter()
+                .map(|argument| argument.get_value().clone()),
+        );
+    }
+
+    /// Argument `index` of the row at `position`, from 0, when each row has `argument_count`
+    /// arguments. None when there is no row there.
+    fn argument_at(&self, index: usize, argument_count: usize, position: i64) -> Option<&Value> {
+        assert!(index < argument_count);
+        (0..self.row_count)
+            .contains(&position)
+            .then(|| &self.arguments[position as usize * argument_count + index])
+    }
+
+    /// Returns the function's value for the current row, whose arguments are `current_row`.
+    pub(crate) fn value(
+        &self,
+        func: &dyn FrameWindowFunc,
+        context: &CallContext<'_>,
+        current_row: &[Register],
+    ) -> Result<Value> {
+        func.value(
+            context,
+            &FrameRows {
+                rows: self,
+                current_row,
+            },
+        )
+    }
+}
+
+impl PartialEq for DialectWindowFrame {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+/// The current row's frame and the call's arguments for the current row.
+struct FrameRows<'a> {
+    rows: &'a DialectWindowFrame,
+    current_row: &'a [Register],
+}
+
+impl WindowFrame for FrameRows<'_> {
+    fn argument(&self, index: usize) -> &Value {
+        self.current_row[index].get_value()
+    }
+
+    fn row_count(&self) -> i64 {
+        self.rows.row_count
+    }
+
+    fn argument_at(&self, index: usize, position: i64) -> Option<&Value> {
+        self.rows
+            .argument_at(index, self.current_row.len(), position)
     }
 }
 

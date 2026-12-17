@@ -1828,6 +1828,12 @@ mod typing {
     const ADD_ROW_COUNT: FunctionId = FunctionId(9132);
     /// A window function that the test dialect does not implement.
     const NOCODE_WINDOW: FunctionId = FunctionId(9133);
+    /// A window function: its argument for the row before the current row
+    /// of the partition.
+    const PREVIOUS: FunctionId = FunctionId(9134);
+    /// A frame window function: returns argument 1 for the frame row at the position given by
+    /// argument 2, or minus the frame's row count when there is no such row.
+    const FRAME_VALUE: FunctionId = FunctionId(9135);
     const INT_FAMILY: OperatorFamily = OperatorFamily(1976);
     const TEXT_LT: (OperatorId, FunctionId) = (OperatorId(664), FunctionId(740));
     const TEXT_CMP: FunctionId = FunctionId(360);
@@ -2757,6 +2763,8 @@ mod typing {
             match self.function {
                 RANK => "rank",
                 ADD_ROW_COUNT => "add_row_count",
+                PREVIOUS => "previous",
+                FRAME_VALUE => "frame_value",
                 other => unreachable!("{other:?} is not an implemented window function"),
             }
         }
@@ -2766,7 +2774,8 @@ mod typing {
             let site_types: Vec<TypeId> = site.arguments.iter().map(|ty| ty.ty.id).collect();
             let args: &[TypeId] = match self.function {
                 RANK => &[],
-                ADD_ROW_COUNT => &[INT],
+                ADD_ROW_COUNT | PREVIOUS => &[INT],
+                FRAME_VALUE => &[INT, INT],
                 other => unreachable!("{other:?} is not an implemented window function"),
             };
             assert_eq!(site_types, args, "{}", self.name());
@@ -2774,7 +2783,22 @@ mod typing {
         }
     }
 
-    impl DialectWindowFunc for MockWindow {
+    impl FrameWindowFunc for MockWindow {
+        fn value(&self, context: &CallContext<'_>, frame: &dyn WindowFrame) -> Result<Value> {
+            self.check_site(context.site);
+            count_call(&self.calls, &format!("{}.value", self.name()));
+            let position = match frame.argument(1) {
+                Value::Null => return Ok(Value::Null),
+                position => int(position),
+            };
+            Ok(match frame.argument_at(0, position) {
+                Some(argument) => argument.clone(),
+                None => integer(-frame.row_count()),
+            })
+        }
+    }
+
+    impl PartitionWindowFunc for MockWindow {
         fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn WindowState>> {
             self.check_site(context.site);
             count_call(&self.calls, &format!("{}.start", self.name()));
@@ -2826,6 +2850,13 @@ mod typing {
                         integer(int(argument) + partition.row_count())
                     }
                 },
+                PREVIOUS => {
+                    assert!(partition.argument_at(0, partition.row_count()).is_none());
+                    partition
+                        .argument_at(0, position - 1)
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                }
                 other => unreachable!("{other:?}"),
             })
         }
@@ -3302,12 +3333,14 @@ mod typing {
             }
         }
 
-        fn window_func(&self, function: FunctionId) -> Result<Arc<dyn DialectWindowFunc>> {
+        fn window_func(&self, function: FunctionId) -> Result<DialectWindowFunc> {
+            let func = Arc::new(MockWindow {
+                function,
+                calls: self.calls.clone(),
+            });
             match function {
-                RANK | ADD_ROW_COUNT => Ok(Arc::new(MockWindow {
-                    function,
-                    calls: self.calls.clone(),
-                })),
+                RANK | ADD_ROW_COUNT | PREVIOUS => Ok(DialectWindowFunc::Partition(func)),
+                FRAME_VALUE => Ok(DialectWindowFunc::Frame(func)),
                 other => Err(LimboError::NotSupported(format!(
                     "the test dialect has no implementation for window function {}",
                     other.0
@@ -4194,6 +4227,16 @@ mod typing {
                 ("nocode_window", []) => {
                     return Ok(chosen(
                         NOCODE_WINDOW,
+                        CallKind::Window { aggregate: false },
+                        INT,
+                    ))
+                }
+                ("previous", [INT]) => {
+                    return Ok(chosen(PREVIOUS, CallKind::Window { aggregate: false }, INT))
+                }
+                ("frame_value", [INT, INT]) => {
+                    return Ok(chosen(
+                        FRAME_VALUE,
                         CallKind::Window { aggregate: false },
                         INT,
                     ))
@@ -5848,6 +5891,11 @@ fn typer_runs_window_functions() {
         "SELECT a, rank() OVER w + 10, count(*) OVER w FROM t WINDOW w AS (ORDER BY a) ORDER BY a",
         &["1|11|2", "1|11|2", "2|13|4", "2|13|4", "3|15|5"],
     );
+    // The function reads its argument for another row of the partition.
+    check(
+        "SELECT a, previous(a) OVER (ORDER BY a, b) FROM t ORDER BY a, b",
+        &["1|NULL", "1|1", "2|1", "2|2", "3|2"],
+    );
     // A query with no rows has no partition.
     dialect.reset_calls();
     check("SELECT rank() OVER () FROM t WHERE a < 0", &[]);
@@ -5860,6 +5908,56 @@ fn typer_runs_window_functions() {
         error.to_string(),
         "a window frame with an offset is not supported"
     );
+}
+
+/// A window function that reads its frame gets the rows of the frame of
+/// each row, and the arguments of the call for the current row.
+#[test]
+fn typer_runs_window_functions_that_read_the_frame() {
+    let (dialect, _db, conn) = typed_tables_db("typer_runs_frame_window_functions.db");
+    conn.execute("INSERT INTO t VALUES (1, 'z'), (2, NULL)")
+        .unwrap();
+    dialect.reset_calls();
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    // The frame of a row ends at the last peer of the row.
+    check(
+        "SELECT a, frame_value(a, 0) OVER w, frame_value(a, 2) OVER w FROM t \
+         WINDOW w AS (ORDER BY a) ORDER BY a",
+        &["1|1|-2", "1|1|-2", "2|1|2", "2|1|2", "3|1|2"],
+    );
+    assert_eq!(dialect.calls("frame_value.value"), 10);
+    // The frame of a row ends at the row.
+    check(
+        "SELECT a, b, frame_value(a, 1) OVER (ORDER BY a, b ROWS UNBOUNDED PRECEDING) FROM t \
+         ORDER BY a, b",
+        &["1|'z'|-1", "1|'x'|1", "2|NULL|1", "2|'Y'|1", "3|NULL|1"],
+    );
+    // The position comes from the current row, and the frame is the
+    // partition.
+    check(
+        "SELECT a, frame_value(a, a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND \
+         UNBOUNDED FOLLOWING) FROM t ORDER BY a",
+        &["1|1", "1|1", "2|2", "2|2", "3|2"],
+    );
+    check(
+        "SELECT a, frame_value(a, 1) OVER (PARTITION BY a) FROM t ORDER BY a",
+        &["1|1", "1|1", "2|2", "2|2", "3|-1"],
+    );
+    // An aggregate and a window function that reads its partition, with
+    // the same OVER clause.
+    check(
+        "SELECT a, frame_value(a, 3) OVER w, count(*) OVER w, rank() OVER w FROM t \
+         WINDOW w AS (ORDER BY a) ORDER BY a",
+        &["1|-2|2|1", "1|-2|2|1", "2|2|4|3", "2|2|4|3", "3|2|5|5"],
+    );
+    for sql in [
+        "SELECT frame_value(a, 0) OVER (ORDER BY a ROWS 1 PRECEDING) FROM t",
+        "SELECT frame_value(a, 0) OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM t",
+        "SELECT frame_value(a, 0) OVER (ORDER BY a ROWS UNBOUNDED PRECEDING EXCLUDE TIES) FROM t",
+    ] {
+        let error = typed_error(&conn, sql).to_string();
+        assert!(error.ends_with("is not supported"), "{sql}: {error}");
+    }
 }
 
 /// The typer types each parameter.

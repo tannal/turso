@@ -133,7 +133,7 @@ pub trait DialectTyper {
 
     /// Returns a window function, such as `rank()` in `rank() OVER (ORDER BY x)`.
     /// Fails with 0A000 when the dialect does not implement the function.
-    fn window_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectWindowFunc>>;
+    fn window_func(&self, function: ast::FunctionId) -> Result<DialectWindowFunc>;
 
     /// Returns a function that returns rows.
     /// Example: `SELECT * FROM generate_series(1, 3)`.

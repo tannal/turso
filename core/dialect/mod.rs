@@ -45,9 +45,9 @@ pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
 pub use funcs::{
     AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
     DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
-    DialectOrdering, DialectScalarFunc, DialectTableFunc, DialectWindowCall, DialectWindowFunc,
-    DialectWindowPartition, IoCoercion, NodeOp, ScalarRequest, TableFuncRows, WindowPartition,
-    WindowState,
+    DialectOrdering, DialectScalarFunc, DialectTableFunc, DialectWindowCall, DialectWindowFrame,
+    DialectWindowFunc, DialectWindowPartition, FrameWindowFunc, IoCoercion, NodeOp,
+    PartitionWindowFunc, ScalarRequest, TableFuncRows, WindowFrame, WindowPartition, WindowState,
 };
 pub use refusal::{Refusal, WindowCallPlace};
 pub use typer::{

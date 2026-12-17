@@ -361,7 +361,7 @@ impl DialectTyper for PgTyper {
         }
     }
 
-    fn window_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectWindowFunc>> {
+    fn window_func(&self, function: ast::FunctionId) -> Result<DialectWindowFunc> {
         crate::runtime::window_func(self, function)
     }
 

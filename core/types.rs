@@ -1239,6 +1239,9 @@ pub enum AggContext {
     /// The partition rows and state of a dialect window function such as `rank()`.
     /// Boxed so that each Register stays small.
     DialectWindow(Box<crate::dialect::DialectWindowPartition>),
+    /// The frame rows of a dialect window function such as `first_value(x)`.
+    /// Boxed so that each Register stays small.
+    DialectFrame(Box<crate::dialect::DialectWindowFrame>),
 }
 
 impl AggContext {
@@ -1265,7 +1268,11 @@ impl AggContext {
     pub(crate) fn payload_mut(&mut self) -> &mut [Value] {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) | Self::Native(_) | Self::Dialect(_) | Self::DialectWindow(_) => {
+            Self::External(_)
+            | Self::Native(_)
+            | Self::Dialect(_)
+            | Self::DialectWindow(_)
+            | Self::DialectFrame(_) => {
                 panic!("payload_mut() called on extension aggregate")
             }
         }
@@ -1276,7 +1283,11 @@ impl AggContext {
     pub(crate) fn payload_vec_mut(&mut self) -> &mut Vec<Value> {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) | Self::Native(_) | Self::Dialect(_) | Self::DialectWindow(_) => {
+            Self::External(_)
+            | Self::Native(_)
+            | Self::Dialect(_)
+            | Self::DialectWindow(_)
+            | Self::DialectFrame(_) => {
                 panic!("payload_vec_mut() called on extension aggregate")
             }
         }
@@ -1286,7 +1297,11 @@ impl AggContext {
     pub fn payload(&self) -> &[Value] {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) | Self::Native(_) | Self::Dialect(_) | Self::DialectWindow(_) => {
+            Self::External(_)
+            | Self::Native(_)
+            | Self::Dialect(_)
+            | Self::DialectWindow(_)
+            | Self::DialectFrame(_) => {
                 panic!("payload() called on extension aggregate")
             }
         }

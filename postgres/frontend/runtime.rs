@@ -30,8 +30,8 @@ use crate::namespace::acl::UsageCheck;
 use crate::typing::{Oid, TyperState};
 use turso_core::dialect::{
     AggregateState, CallContext, CallSite, DialectAggFunc, DialectArrayOps, DialectCompareFunc,
-    DialectScalarFunc, DialectTableFunc, DialectWindowFunc, IoCoercion, NodeOp, TableFuncRows,
-    WindowPartition, WindowState,
+    DialectScalarFunc, DialectTableFunc, DialectWindowFunc, IoCoercion, NodeOp,
+    PartitionWindowFunc, TableFuncRows, WindowPartition, WindowState,
 };
 use turso_core::{ast, Connection, IOResult, LimboError, Register, Result, Value, ValueRef};
 use turso_pg_catalog::{PgAggregate, PgProc, PgType};
@@ -614,16 +614,16 @@ pub(crate) fn aggregate_code(
 
 /// Returns the PostgreSQL window function `function` for
 /// [turso_core::dialect::DialectTyper::window_func].
-pub(crate) fn window_func(
-    typer: &PgTyper,
-    function: ast::FunctionId,
-) -> Result<Arc<dyn DialectWindowFunc>> {
+pub(crate) fn window_func(typer: &PgTyper, function: ast::FunctionId) -> Result<DialectWindowFunc> {
     typer.typer().require_implementation(function.0)?;
     let row = PgProc::by_oid(function.0)
         .expect("a window function that has an implementation has a pg_proc row");
     let port = crate::functions::implementation(function.0)
         .expect("a window function that has an implementation has a port");
-    Ok(Arc::new(PgWindowCode { row, port }))
+    Ok(DialectWindowFunc::Partition(Arc::new(PgWindowCode {
+        row,
+        port,
+    })))
 }
 
 /// A PostgreSQL window function that has a port, such as `rank()`.
@@ -640,7 +640,7 @@ impl std::fmt::Debug for PgWindowCode {
     }
 }
 
-impl DialectWindowFunc for PgWindowCode {
+impl PartitionWindowFunc for PgWindowCode {
     fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn WindowState>> {
         Ok(Box::new(PgWindowState {
             row: self.row,

@@ -813,8 +813,10 @@ impl std::fmt::Display for WindowFunc {
 pub enum AccumulatorFunc {
     Agg(AggFunc),
     Window(WindowFunc),
-    /// A typed dialect's window function, such as PostgreSQL's rank(). AggStep adds each row
-    /// of the partition, then AggValue returns each row's value in the window's order.
+    /// A typed dialect's window function, such as PostgreSQL's rank(). For a function that reads
+    /// its partition, AggStep adds each row of the partition, then AggValue returns each row's
+    /// value in the window's order. For a function that reads its frame, AggStep adds each row
+    /// of the current row's frame, and AggValue returns the current row's value.
     DialectWindow(Arc<crate::dialect::DialectWindowCall>),
 }
 

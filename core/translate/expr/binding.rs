@@ -2138,27 +2138,38 @@ fn bind_typed_window(
         )
     } else {
         let func = resolver.catalog.typer().window_func(function)?;
-        check_typed_frame_has_no_offset(&window.frame)?;
         crate::turso_assert!(
             filter_over.filter_clause.is_none(),
             "the typer refuses a FILTER of a window function"
         );
-        // A dialect window function cannot read the frame, so the call's frame changes nothing.
-        // A frame over the whole partition makes core add every row before it asks for the first
-        // value, so the function can read the row count, as ntile(2) must.
-        let window = crate::translate::plan::Window {
-            frame: crate::translate::plan::Frame {
-                mode: ast::FrameMode::Rows,
-                start: ast::FrameBound::UnboundedPreceding,
-                end: ast::FrameBound::UnboundedFollowing,
-                exclude: None,
-            },
-            ..window
+        let window = match &func {
+            crate::dialect::DialectWindowFunc::Partition(_) => {
+                check_typed_frame_has_no_offset(&window.frame)?;
+                // The function cannot read the frame, so the call's frame changes nothing. A
+                // frame over the whole partition makes core add every row before it asks for the
+                // first value, so the function can read the row count, as ntile(2) must.
+                crate::translate::plan::Window {
+                    frame: crate::translate::plan::Frame {
+                        mode: ast::FrameMode::Rows,
+                        start: ast::FrameBound::UnboundedPreceding,
+                        end: ast::FrameBound::UnboundedFollowing,
+                        exclude: None,
+                    },
+                    ..window
+                }
+            }
+            crate::dialect::DialectWindowFunc::Frame(_) => {
+                // The window adds each frame row to the copy that the function reads, as it adds
+                // it to an aggregate's state. So the same frames work as for a dialect aggregate.
+                check_typed_aggregate_frame(&window.frame)?;
+                window
+            }
         };
         let call = crate::dialect::DialectWindowCall {
             site,
             func,
             peer_keys: Vec::new(),
+            current_row: None,
         };
         (
             crate::function::AccumulatorFunc::DialectWindow(Arc::new(call)),
