@@ -342,3 +342,20 @@ expect {
     3|3
     |6
 }
+
+# min and max of text compare with the argument's collation.
+test window-min-and-max-of-text {
+    CREATE TABLE wt (a int, t text);
+    INSERT INTO wt VALUES (1, 'b'), (2, 'a'), (3, 'c'), (4, NULL), (5, 'd');
+    SELECT a, min(t) OVER (ORDER BY a), max(t) OVER (ORDER BY a ROWS 1 PRECEDING),
+           max(t COLLATE "C") OVER (ORDER BY a), min(t) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),
+           max(upper(t)) OVER (PARTITION BY a % 2 ORDER BY a)
+    FROM wt ORDER BY a;
+}
+expect {
+    1|b|b|b|a|B
+    2|a|b|b|a|A
+    3|a|c|c|a|C
+    4|a|c|c|c|A
+    5|a|d|d|d|D
+}

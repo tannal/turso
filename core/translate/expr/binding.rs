@@ -2114,65 +2114,38 @@ fn bind_typed_window(
     let crate::dialect::CallKind::Window { aggregate } = chosen.kind else {
         unreachable!("bind_typed_call binds only a window call here");
     };
-    let site = crate::dialect::CallSite {
-        function: Some(function),
-        arguments: args
-            .iter()
-            .map(|arg| typing.value_type(arg, binding.tables.as_deref()))
-            .collect(),
-        result: chosen.result,
-        input_collation: chosen.input_collation,
-    };
-    let (func, window) = if aggregate {
-        let func = resolver
-            .catalog
-            .typer()
-            .agg_func(crate::dialect::AggregateRequest::Function(function))?;
-        let aggregate = crate::dialect::DialectAggregate { site, func };
-        (
-            crate::function::AccumulatorFunc::Agg(crate::function::AggFunc::Dialect(Arc::new(
-                aggregate,
-            ))),
-            typed_window_of_frame_reader(window),
-        )
+    // An aggregate gets its code below, after its call is finished, as in resolve_agg_func.
+    // A window function's code says which rows the window gives it.
+    let window_func = if aggregate {
+        None
     } else {
-        let func = resolver.catalog.typer().window_func(function)?;
         crate::turso_assert!(
             filter_over.filter_clause.is_none(),
             "the typer refuses a FILTER of a window function"
         );
-        let window = match &func {
-            crate::dialect::DialectWindowFunc::Partition(_) => {
-                check_typed_frame_has_no_offset(&window.frame)?;
-                // The function cannot read the frame, so the call's frame changes nothing. A
-                // frame over the whole partition makes core add every row before it asks for the
-                // first value, so the function can read the row count, as ntile(2) must.
-                crate::translate::plan::Window {
-                    frame: crate::translate::plan::Frame {
-                        mode: ast::FrameMode::Rows,
-                        start: ast::FrameBound::UnboundedPreceding,
-                        end: ast::FrameBound::UnboundedFollowing,
-                        exclude: None,
-                    },
-                    ..window
-                }
+        Some(resolver.catalog.typer().window_func(function)?)
+    };
+    let window = match &window_func {
+        Some(crate::dialect::DialectWindowFunc::Partition(_)) => {
+            check_typed_frame_has_no_offset(&window.frame)?;
+            // The function cannot read the frame, so the call's frame changes nothing. A
+            // frame over the whole partition makes core add every row before it asks for the
+            // first value, so the function can read the row count, as ntile(2) must.
+            crate::translate::plan::Window {
+                frame: crate::translate::plan::Frame {
+                    mode: ast::FrameMode::Rows,
+                    start: ast::FrameBound::UnboundedPreceding,
+                    end: ast::FrameBound::UnboundedFollowing,
+                    exclude: None,
+                },
+                ..window
             }
-            crate::dialect::DialectWindowFunc::Frame(_) => {
-                // The window adds each frame row to the copy that the function reads, as it adds
-                // it to an aggregate's state.
-                typed_window_of_frame_reader(window)
-            }
-        };
-        let call = crate::dialect::DialectWindowCall {
-            site,
-            func,
-            peer_keys: Vec::new(),
-            current_row: None,
-        };
-        (
-            crate::function::AccumulatorFunc::DialectWindow(Arc::new(call)),
-            window,
-        )
+        }
+        // The window adds each frame row to the aggregate's state, or to the copy of the frame
+        // that the window function reads.
+        None | Some(crate::dialect::DialectWindowFunc::Frame(_)) => {
+            typed_window_of_frame_reader(window)
+        }
     };
     // As in PostgreSQL, calls whose windows have the same PARTITION BY, ORDER BY and frame
     // share one window: `sum(a) OVER w, count(*) OVER w`.
@@ -2212,6 +2185,44 @@ fn bind_typed_window(
         crate::dialect::ExprClauseKind::Result,
         binding.tables.as_deref(),
     )?;
+    let Expr::Typed(typed) = &*expr else {
+        unreachable!("the typer keeps the WindowFunc node");
+    };
+    let ast::Typed::WindowFunc {
+        args,
+        input_collation,
+        ..
+    } = &**typed
+    else {
+        unreachable!("the typer keeps the WindowFunc node");
+    };
+    let typer = resolver.catalog.typer();
+    // The site gets the finished call's collations: max(text) compares with its argument's.
+    let site = crate::dialect::CallSite {
+        function: Some(function),
+        arguments: args
+            .iter()
+            .map(|arg| typing.value_type(arg, binding.tables.as_deref()))
+            .collect(),
+        result: typed.value_type(typer.boolean_type()),
+        input_collation: *input_collation,
+    };
+    let func = match window_func {
+        None => crate::function::AccumulatorFunc::Agg(crate::function::AggFunc::Dialect(Arc::new(
+            crate::dialect::DialectAggregate {
+                site,
+                func: typer.agg_func(crate::dialect::AggregateRequest::Function(function))?,
+            },
+        ))),
+        Some(func) => crate::function::AccumulatorFunc::DialectWindow(Arc::new(
+            crate::dialect::DialectWindowCall {
+                site,
+                func,
+                peer_keys: Vec::new(),
+                current_row: None,
+            },
+        )),
+    };
     // PostgreSQL computes equal calls in one window once, unless they are volatile.
     let is_listed = !expr_is_volatile(expr, resolver)? && {
         let linked = query.windows.borrow();
