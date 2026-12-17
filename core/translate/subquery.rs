@@ -1501,6 +1501,7 @@ fn emit_from_clause_table(
         from_clause_has_right_or_full_join,
     )?;
     let table_reference = &mut tables.joined_tables_mut()[table_index];
+    check_sequence_columns_read(table_reference, &t_ctx.resolver)?;
     // As in SQLite, the MATERIALIZE step that fills a subquery's table comes
     // before the step that reads the table. A coroutine's body stays below the
     // step that reads it.
@@ -1550,6 +1551,28 @@ fn emit_from_clause_table(
         );
     }
     program.pop_current_parent_explain();
+    Ok(())
+}
+
+/// Calls [crate::dialect::DialectChecks::check_reads_sequence_log_cnt] when `table` is a
+/// sequence in FROM and the statement reads its `log_cnt`. This runs when the table is
+/// emitted. Before that, `col_used_mask` does not include columns that only a correlated
+/// subquery reads.
+fn check_sequence_columns_read(table: &JoinedTable, resolver: &Resolver) -> Result<()> {
+    const LOG_CNT_COLUMN: usize = 1;
+    let Table::FromClauseSubquery(subquery) = &table.table else {
+        return Ok(());
+    };
+    let Plan::Select(plan) = subquery.plan.as_ref() else {
+        return Ok(());
+    };
+    if plan.sequence_state.is_some() && table.col_used_mask.get(LOG_CNT_COLUMN) {
+        resolver
+            .catalog
+            .dialect
+            .checks()
+            .check_reads_sequence_log_cnt()?;
+    }
     Ok(())
 }
 

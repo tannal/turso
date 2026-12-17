@@ -180,9 +180,9 @@ pub trait DialectChecks {
         terms_are_result_columns: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
-    /// Checks a FROM clause that reads a sequence as a table, such as `SELECT * FROM s`.
-    /// The columns have no PostgreSQL types, so PostgreSQL fails with 0A000.
-    fn check_reads_sequence_as_relation(&self) -> Result<()>;
+    /// Checks a read of the column `log_cnt` of a sequence in FROM, such as
+    /// `SELECT log_cnt FROM s` or `SELECT * FROM s`. Core stores no such counter and returns 0.
+    fn check_reads_sequence_log_cnt(&self) -> Result<()>;
 }
 
 /// What a DROP removes ([DialectChecks::check_drop_of_used_relation]).

@@ -669,6 +669,11 @@ pub trait Dialect: Send + Sync + 'static {
     /// order of the proposed rows. SQLite updates the row again.
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool;
 
+    /// The names of the types of `last_value`, `log_cnt` and `is_called`, in this order, when
+    /// FROM reads a sequence as a table. Example: `SELECT is_called FROM s` is BOOLEAN in
+    /// SQLite and `bool` in PostgreSQL.
+    fn sequence_relation_types(&self) -> [&'static str; 3];
+
     /// How LIMIT and OFFSET values are computed and checked.
     fn limit_offset_evaluation(&self) -> LimitOffsetEvaluation;
 

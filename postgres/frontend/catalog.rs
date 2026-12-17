@@ -54,6 +54,13 @@ pub(crate) const PG_DATABASE_OWNER_OID: i64 = 6171;
 /// It is listed in pg_roles but is not a role of the engine.
 pub(crate) const PG_DATABASE_OWNER_NAME: &str = "pg_database_owner";
 
+/// The columns of a PostgreSQL sequence relation and their types, as in pg_attribute.
+const SEQUENCE_RELATION_COLUMNS: [(&str, &str); 3] = [
+    ("last_value", "int8"),
+    ("log_cnt", "int8"),
+    ("is_called", "bool"),
+];
+
 /// The name prefix of a table's automatic indexes.
 const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
 
@@ -774,6 +781,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn sequence_relation_types(&self) -> [&'static str; 3] {
+        SEQUENCE_RELATION_COLUMNS.map(|(_, type_name)| type_name)
+    }
+
     fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
         turso_core::dialect::LimitOffsetEvaluation::ByDialect
     }
@@ -958,11 +969,12 @@ impl DialectChecks for PostgresDialect {
         Ok(())
     }
 
-    // FIXME(pg-typer-hooks): PostgreSQL accepts `SELECT last_value FROM s`. Core reads sequence
-    // state into untyped registers. Typed constants or a scan of the sequence would replace this.
-    fn check_reads_sequence_as_relation(&self) -> Result<()> {
+    // FIXME(pg-sequence-wal): in PostgreSQL, log_cnt is the number of nextval calls left
+    // before it writes the next WAL record for the sequence. Core has no such counter.
+    // A counter that core updates the same way would replace this refusal.
+    fn check_reads_sequence_log_cnt(&self) -> Result<()> {
         Err(turso_core::LimboError::NotSupported(
-            "reading a sequence as a relation is not supported".to_string(),
+            "reading log_cnt of a sequence is not supported".to_string(),
         ))
     }
 
@@ -2395,9 +2407,12 @@ impl SnapshotRows for PgAttributeTable {
                 ));
             }
         }
-        let sequence = crate::catalog_columns::typed_columns(
-            "CREATE TABLE sequence_columns (last_value int8, log_cnt int8, is_called bool)",
-        );
+        let sequence = crate::catalog_columns::typed_columns(&format!(
+            "CREATE TABLE sequence_columns ({})",
+            SEQUENCE_RELATION_COLUMNS
+                .map(|(name, ty)| format!("{name} {ty}"))
+                .join(", ")
+        ));
         for (oid, _, _) in sequence_catalog_entries(&schema) {
             for (position, column) in sequence.iter().enumerate() {
                 rows.push(attribute_row(

@@ -374,6 +374,10 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
+    fn sequence_relation_types(&self) -> [&'static str; 3] {
+        ["BIGINT", "BIGINT", "BOOLEAN"]
+    }
+
     fn limit_offset_evaluation(&self) -> crate::dialect::LimitOffsetEvaluation {
         crate::dialect::LimitOffsetEvaluation::MustBeInteger
     }
@@ -546,7 +550,7 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
-    fn check_reads_sequence_as_relation(&self) -> Result<()> {
+    fn check_reads_sequence_log_cnt(&self) -> Result<()> {
         Ok(())
     }
 

@@ -390,6 +390,10 @@ impl Dialect for SqliteDialect {
         false
     }
 
+    fn sequence_relation_types(&self) -> [&'static str; 3] {
+        ["BIGINT", "BIGINT", "BOOLEAN"]
+    }
+
     fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
         turso_core::dialect::LimitOffsetEvaluation::MustBeInteger
     }
@@ -563,7 +567,7 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    fn check_reads_sequence_as_relation(&self) -> Result<()> {
+    fn check_reads_sequence_log_cnt(&self) -> Result<()> {
         Ok(())
     }
 
