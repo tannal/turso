@@ -41,12 +41,9 @@ pub enum Refusal<'a> {
         kind: super::SelfReference,
     },
     /// No table in scope has `column`. `table` is the written qualifier, if any.
-    /// - `row_of_table`: a table name in scope, when the name is that alone or `table.*`.
-    ///   PostgreSQL reads `SELECT t FROM t` as the table's row. Turso fails with 0A000.
     MissingColumn {
         table: Option<&'a str>,
         column: &'a str,
-        row_of_table: Option<&'a str>,
     },
     /// No table in scope has the qualifier `table`.
     UnknownQualifier { table: &'a str, column: &'a str },
@@ -135,7 +132,6 @@ impl Refusal<'_> {
             Self::MissingColumn {
                 table: Some(table),
                 column,
-                ..
             }
             | Self::UnknownQualifier { table, column } => {
                 format!("no such column: {table}.{column}")
@@ -143,7 +139,6 @@ impl Refusal<'_> {
             Self::MissingColumn {
                 table: None,
                 column,
-                ..
             } => format!("no such column: {column}"),
             Self::AmbiguousColumn {
                 table: Some(table),

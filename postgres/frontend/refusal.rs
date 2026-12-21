@@ -74,19 +74,10 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
                 )
             }
         }
-        // FIXME(pg-composite): PostgreSQL reads `t` in `SELECT t FROM t` as the whole row, and
-        // `t.*` too. Core has no row value for typed dialects.
-        Refusal::MissingColumn {
-            row_of_table: Some(table),
-            ..
-        } => LimboError::NotSupported(format!(
-            "a reference to the row of table {table} is not supported"
-        )),
         // PostgreSQL quotes only an unqualified name.
         Refusal::MissingColumn {
             table: Some(table),
             column,
-            row_of_table: None,
         } => sqlstate_error(
             ERRCODE_UNDEFINED_COLUMN,
             format!("column {table}.{column} does not exist"),
@@ -95,7 +86,6 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
         Refusal::MissingColumn {
             table: None,
             column,
-            row_of_table: None,
         } => sqlstate_error(
             ERRCODE_UNDEFINED_COLUMN,
             format!("column \"{column}\" does not exist"),

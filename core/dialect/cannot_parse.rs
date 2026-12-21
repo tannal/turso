@@ -550,6 +550,10 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
+    fn check_whole_row_reference(&self, missing_column: Refusal<'_>) -> Result<()> {
+        Err(missing_column.sqlite_error())
+    }
+
     fn check_distinct_order_by(
         &self,
         _terms_are_result_columns: &dyn Fn() -> Result<bool>,

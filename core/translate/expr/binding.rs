@@ -7,12 +7,12 @@ use crate::schema::{
 };
 use crate::translate::bind::BindContext;
 use crate::translate::catalog::CatalogContext;
-use crate::translate::expand::{expand_star, CteScope};
+use crate::translate::expand::{append_table_star, expand_star, CteScope};
 use crate::translate::expr::walk::for_each_child_mut;
 use crate::translate::plan::{
-    is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
-    ColumnLookup, ColumnUsedMask, JoinInfo, JoinType, NonFromClauseSubquery, OuterQueryReference,
-    ResolvedColumn, SubqueryOrigin,
+    alias_or_stored_name, is_schema_table, merge_columns, resolve_unqualified_column_except,
+    unqualified_column_sources, ColumnLookup, ColumnUsedMask, JoinInfo, JoinType,
+    NonFromClauseSubquery, OuterQueryReference, ResolvedColumn, SubqueryOrigin,
 };
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
@@ -1169,6 +1169,9 @@ fn bind_and_type(
             // A result column alias, already replaced with a copy of the column's typed value:
             // `SELECT m IS NULL AS g FROM t ORDER BY g`.
             other if is_typed_node(other) => return Ok(()),
+            // The row of a table: `t` in `SELECT to_json(t) FROM t`. Its fields are bound
+            // columns, and the typer types the row below.
+            Expr::Unresolved(node) if matches!(**node, ast::Unresolved::WholeRow { .. }) => {}
             other => {
                 let node: &'static str = (&*other).into();
                 return Err(crate::dialect::typer::typer_gap_error(&format!(
@@ -2603,7 +2606,6 @@ fn bind_id(
             crate::dialect::Refusal::MissingColumn {
                 table: None,
                 column: id.as_str(),
-                row_of_table: None,
             },
         ));
     };
@@ -2764,15 +2766,19 @@ fn bind_id(
         *expr = Expr::Literal(ast::Literal::String(id.as_literal()));
         Ok(WalkControl::Continue)
     } else {
-        Err(resolver
-            .catalog
-            .dialect
-            .refusal_error(crate::dialect::Refusal::MissingColumn {
-                table: None,
-                column: id.as_str(),
-                row_of_table: names_a_table(referenced_tables, &normalized_id, excluded)
-                    .then_some(id.as_str()),
-            }))
+        let missing_column = crate::dialect::Refusal::MissingColumn {
+            table: None,
+            column: id.as_str(),
+        };
+        let dialect = &resolver.catalog.dialect;
+        if names_a_table(referenced_tables, &normalized_id, excluded) {
+            dialect.checks().check_whole_row_reference(missing_column)?;
+            if let Some(row) = whole_row(&normalized_id, referenced_tables, excluded, resolver)? {
+                *expr = row;
+                return Ok(WalkControl::SkipChildren);
+            }
+        }
+        Err(dialect.refusal_error(missing_column))
     }
 }
 
@@ -2808,7 +2814,6 @@ fn bind_qualified(
             crate::dialect::Refusal::MissingColumn {
                 table: Some(tbl.as_str()),
                 column: id.as_str(),
-                row_of_table: None,
             },
         ));
     };
@@ -2851,17 +2856,128 @@ fn bind_qualified(
             ))
         }
         QualifiedNameMatch::NoColumn => {
-            return Err(resolver.catalog.dialect.refusal_error(
-                crate::dialect::Refusal::MissingColumn {
-                    table: Some(tbl.as_str()),
-                    column: id.as_str(),
-                    row_of_table: (id.as_str() == "*").then_some(tbl.as_str()),
-                },
-            ))
+            let missing_column = crate::dialect::Refusal::MissingColumn {
+                table: Some(tbl.as_str()),
+                column: id.as_str(),
+            };
+            let dialect = &resolver.catalog.dialect;
+            if id.as_str() != "*" {
+                return Err(dialect.refusal_error(missing_column));
+            }
+            dialect.checks().check_whole_row_reference(missing_column)?;
+            let row = whole_row(
+                &normalized_table_name,
+                referenced_tables,
+                scope.hidden_tables,
+                resolver,
+            )?;
+            let Some(row) = row else {
+                return Err(dialect.refusal_error(missing_column));
+            };
+            *expr = row;
+            return Ok(WalkControl::SkipChildren);
         }
         QualifiedNameMatch::NoTable => unreachable!("handled above"),
     }
     Ok(WalkControl::Continue)
+}
+
+/// The row of the table `name` of the query as one value ([ast::Unresolved::WholeRow]). The
+/// table is found as `SELECT name.*` finds it, so a name that two tables have is ambiguous. The
+/// tables of the enclosing queries come after. None when no table has the name.
+fn whole_row(
+    name: &str,
+    tables: &mut TableReferences,
+    excluded: &[TableInternalId],
+    resolver: &Resolver<'_>,
+) -> Result<Option<Expr>> {
+    let excluded_has_name = tables
+        .joined_tables()
+        .iter()
+        .any(|table| excluded.contains(&table.internal_id) && table.identifier == name);
+    let mut columns = Vec::new();
+    let (table, stored) = if !excluded_has_name
+        && append_table_star(tables.ident_rules(), tables, &mut columns, name, false)?
+    {
+        let Some(table) = tables
+            .joined_tables()
+            .iter()
+            .find(|table| alias_or_stored_name(table) == name)
+        else {
+            return Err(LimboError::NotSupported(
+                "the row of a table inside a parenthesized join is not supported".to_string(),
+            ));
+        };
+        (
+            table.internal_id,
+            stored_table(&table.table, table.namespace),
+        )
+    } else {
+        let Some(outer) = tables
+            .outer_query_refs()
+            .iter()
+            .find(|table| table.identifier == name)
+        else {
+            return Ok(None);
+        };
+        let (internal_id, table) = (outer.internal_id, outer.table.clone());
+        let stored = stored_table(&table, outer.namespace);
+        for (index, column) in table.columns().iter().enumerate() {
+            if column.hidden() {
+                continue;
+            }
+            let field = Expr::Column {
+                database: None,
+                table: internal_id,
+                column: index,
+                is_rowid_alias: column.is_rowid_alias(),
+            };
+            columns.push(ast::ResultColumn::Expr(Box::new(field), None));
+            tables.mark_column_used(internal_id, index);
+        }
+        (internal_id, stored)
+    };
+    resolver
+        .typing
+        .check_star_columns_have_types(&columns, tables)?;
+    let fields = columns.into_iter().map(|column| {
+        let ast::ResultColumn::Expr(field, _) = column else {
+            unreachable!("a column of a qualified star is an expression");
+        };
+        *field
+    });
+    // The code of the row reads the row id to see a row that an outer join left out. The read
+    // is a child of the node, so that each walk of the expression sees it.
+    let has_rowid = tables
+        .find_table_by_internal_id(table)
+        .is_some_and(|(_, table)| table.btree().is_some_and(|table| table.has_rowid));
+    let row_id = has_rowid.then(|| {
+        tables.mark_rowid_referenced(table);
+        Expr::RowId {
+            database: None,
+            table,
+        }
+    });
+    Ok(Some(Expr::Unresolved(Box::new(
+        ast::Unresolved::WholeRow {
+            table,
+            stored,
+            row_id,
+            fields: fields.collect(),
+        },
+    ))))
+}
+
+/// `table` of `namespace` as a table that a database stores, or None.
+fn stored_table(table: &Table, namespace: NamespaceRef) -> Option<ast::StoredTable> {
+    match table {
+        Table::BTree(btree) => Some(ast::StoredTable {
+            database: namespace.database_id,
+            namespace: namespace.id.as_u32(),
+            name: btree.name.as_str().to_string(),
+        }),
+        Table::Virtual(_) | Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => None,
+    }
 }
 
 /// Binds a name with two qualifiers for [bind_node].

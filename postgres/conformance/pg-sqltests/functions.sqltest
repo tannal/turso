@@ -3124,7 +3124,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test row-to-json-of-a-row-takes-at-most-two-arguments {
     CREATE TABLE row_to_json_arguments (id int);
     INSERT INTO row_to_json_arguments VALUES (1);
@@ -3133,10 +3132,7 @@ test row-to-json-of-a-row-takes-at-most-two-arguments {
 @sqlstate 42883
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test to-jsonb-of-a-row-takes-one-argument {
     CREATE TABLE to_jsonb_arguments (id int);
     INSERT INTO to_jsonb_arguments VALUES (1);
@@ -3145,10 +3141,7 @@ test to-jsonb-of-a-row-takes-one-argument {
 @sqlstate 42883
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test row-to-json-of-a-row-and-a-number-finds-no-function {
     CREATE TABLE row_to_json_number (id int);
     INSERT INTO row_to_json_number VALUES (1);
@@ -3157,10 +3150,7 @@ test row-to-json-of-a-row-and-a-number-finds-no-function {
 @sqlstate 42883
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test row-to-json-of-two-rows-finds-no-function {
     CREATE TABLE row_to_json_rows (id int);
     INSERT INTO row_to_json_rows VALUES (1);
@@ -3169,10 +3159,7 @@ test row-to-json-of-two-rows-finds-no-function {
 @sqlstate 42883
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test row-to-json-of-a-row-and-a-text-finds-no-function {
     CREATE TABLE row_to_json_text (id int);
     INSERT INTO row_to_json_text VALUES (1);
@@ -3181,8 +3168,6 @@ test row-to-json-of-a-row-and-a-text-finds-no-function {
 @sqlstate 42883
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @compat-gap "syntax:whole-row"
 test row-to-json-pretty-is-a-string-literal-or-a-condition {
