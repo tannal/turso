@@ -1966,6 +1966,86 @@ fn test_cdc_mvcc_failed_insert_then_empty_commit(db: TempDatabase) {
     );
 }
 
+/// A COMMIT that fails because of a deferred foreign key violation leaves the
+/// transaction open, so it writes no COMMIT record. The COMMIT that succeeds
+/// writes the only one.
+#[turso_macros::test(mvcc)]
+fn test_cdc_v2_no_commit_record_when_deferred_fk_refuses_commit(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute("CREATE TABLE p (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE c (r REFERENCES p DEFERRABLE INITIALLY DEFERRED)")
+        .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('full')")
+        .unwrap();
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO c VALUES (1)").unwrap();
+    let error = conn.execute("COMMIT").unwrap_err();
+    assert_that!(error.to_string()).contains("FOREIGN KEY constraint failed");
+    conn.execute("INSERT INTO p VALUES (1)").unwrap();
+    conn.execute("COMMIT").unwrap();
+
+    let rows = limbo_exec_rows(
+        &conn,
+        "SELECT change_type, table_name FROM turso_cdc ORDER BY change_id",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Integer(1), Value::Text("c".to_string())],
+            vec![Value::Integer(1), Value::Text("p".to_string())],
+            vec![Value::Integer(2), Value::Null],
+        ]
+    );
+}
+
+/// A COMMIT that is refused because an INSERT is unfinished writes no COMMIT
+/// record, inside BEGIN and outside it.
+#[turso_macros::test(mvcc)]
+fn test_cdc_v2_no_commit_record_when_unfinished_write_refuses_commit(db: TempDatabase) {
+    for (begin, end, refusal) in [
+        ("BEGIN", "COMMIT", "cannot commit transaction"),
+        ("", "", "no transaction is active"),
+    ] {
+        let conn = db.connect_limbo();
+        conn.execute("DROP TABLE IF EXISTS t").unwrap();
+        conn.execute("DROP TABLE IF EXISTS turso_cdc").unwrap();
+        conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+            .unwrap();
+        conn.execute("PRAGMA capture_data_changes_conn('full')")
+            .unwrap();
+
+        conn.execute(begin).unwrap();
+        let mut insert = conn
+            .prepare("INSERT INTO t VALUES (1), (2) RETURNING x")
+            .unwrap();
+        insert
+            .run_one_step_blocking(|| Ok(()), || Ok(()))
+            .unwrap()
+            .expect("the INSERT must return its first row");
+        let error = conn.execute("COMMIT").unwrap_err();
+        assert_that!(error.to_string()).contains(refusal);
+        insert.run_ignore_rows().unwrap();
+        conn.execute(end).unwrap();
+
+        let rows = limbo_exec_rows(
+            &conn,
+            "SELECT change_type, table_name FROM turso_cdc ORDER BY change_id",
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Integer(1), Value::Text("t".to_string())],
+                vec![Value::Integer(1), Value::Text("t".to_string())],
+                vec![Value::Integer(2), Value::Null],
+            ],
+            "begin: {begin:?}"
+        );
+    }
+}
+
 /// Regression test for https://github.com/tursodatabase/turso/issues/7677.
 ///
 /// With CDC v2 enabled, an explicit COMMIT emits a CDC commit record. For a transaction that

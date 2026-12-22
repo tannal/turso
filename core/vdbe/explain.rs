@@ -1143,6 +1143,15 @@ fn insn_to_row(
                 0,
                 "".to_string(),
             ),
+            Insn::CheckCommit => (
+                "CheckCommit",
+                0,
+                0,
+                0,
+                Value::build_text(""),
+                0,
+                String::new(),
+            ),
             Insn::CheckPermissions { relation } => (
                 "CheckPermissions",
                 0,

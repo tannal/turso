@@ -2028,6 +2028,8 @@ pub(super) fn emit_cdc_explicit_commit_insns(
         collation: CollationSeq::BINARY,
     });
 
+    program.emit_insn(Insn::CheckCommit);
+
     // The CDC record write needs a transaction; joins the open one (keeping its mode) if any.
     program.emit_insn(Insn::Transaction {
         db: crate::MAIN_DB_ID,

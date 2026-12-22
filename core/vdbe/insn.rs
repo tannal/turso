@@ -1441,6 +1441,11 @@ pub enum Insn {
         read_only: bool,
     },
 
+    /// Fail with the error of the COMMIT that follows, if it cannot run now.
+    /// COMMIT writes the CDC COMMIT record before `AutoCommit`, and nothing
+    /// removes the record when `AutoCommit` fails and the transaction stays open.
+    CheckCommit,
+
     /// Execute a named savepoint operation.
     Savepoint {
         op: SavepointOp,
@@ -2815,6 +2820,7 @@ impl InsnVariants {
             InsnVariants::NotSupported => execute::op_not_supported,
             InsnVariants::Transaction => execute::op_transaction,
             InsnVariants::AutoCommit => execute::op_auto_commit,
+            InsnVariants::CheckCommit => execute::op_check_commit,
             InsnVariants::Savepoint => execute::op_savepoint,
             InsnVariants::Goto => execute::op_goto,
             InsnVariants::Gosub => execute::op_gosub,

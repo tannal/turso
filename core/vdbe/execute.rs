@@ -5757,6 +5757,18 @@ pub(super) fn op_auto_commit(
     Ok(res)
 }
 
+pub(super) fn op_check_commit(
+    _program: &Program,
+    state: &mut ProgramState,
+    _insn: &Insn,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    check_commit_allowed(connection, pager)?;
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
 pub(super) fn op_savepoint(
     program: &Program,
     state: &mut ProgramState,
