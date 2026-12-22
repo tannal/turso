@@ -369,12 +369,14 @@ impl TyperHandle {
             if let ast::Typed::CoerceToDomain { ty, .. } = typed.as_ref() {
                 let typer = resolver.catalog.typer();
                 if let Some(mut domain_default) = typer.domain_constraints(*ty)?.default {
-                    bind_column_default(
-                        &mut domain_default,
-                        DefaultBind::Stored,
-                        column,
-                        resolver,
-                    )?;
+                    resolver.in_stored_expression(|| {
+                        bind_column_default(
+                            &mut domain_default,
+                            DefaultBind::Stored,
+                            column,
+                            resolver,
+                        )
+                    })?;
                     default = domain_default;
                 }
             }
