@@ -90,3 +90,11 @@ test any-value-takes-one-argument {
 expect error {
     function any_value\(integer, integer\) does not exist
 }
+
+test any-value-in-from {
+    SELECT * FROM any_value(3);
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in functions in FROM
+}
