@@ -265,6 +265,17 @@ mod rename_column_view {
 
             if let Some(ref sources) = scope_sources {
                 for sorted_col in &mut select.order_by {
+                    // As in SQLite, an ORDER BY term that names an alias of
+                    // the result sorts by that alias, also when the alias has
+                    // the name of the renamed column.
+                    if is_order_by_alias_ref(
+                        self.schema.ident_rules(),
+                        &select.body,
+                        &sorted_col.expr,
+                        self.old_column,
+                    ) {
+                        continue;
+                    }
                     self.rewrite_expr(&mut sorted_col.expr, sources, outer_scopes, &mut changed)?;
                 }
                 if let Some(ref mut limit) = select.limit {

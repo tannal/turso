@@ -61,3 +61,20 @@ expect {
     CREATE VIEW w AS SELECT a FROM v
     2
 }
+
+# An ORDER BY term that names an alias of the result sorts by that alias. So
+# the rename keeps it, also when the alias has the name of the renamed
+# column.
+test rename-column-keeps-order-by-term-that-names-an-alias {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (2, 10), (1, 20);
+    CREATE VIEW v AS SELECT b AS a FROM t ORDER BY a;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name = 'v';
+    SELECT * FROM v;
+}
+expect {
+    CREATE VIEW v AS SELECT b AS a FROM t ORDER BY a
+    10
+    20
+}
