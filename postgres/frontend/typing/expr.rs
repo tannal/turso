@@ -5,6 +5,8 @@
 //! The binder calls the typer on a node after its children are typed. So each function here
 //! is the part of a PostgreSQL `transform*` function that runs after the children.
 
+use std::cmp::Ordering;
+
 use turso_ast::typed::{BooleanTest, SqlValueFunction, Strategy};
 use turso_ast::{
     self as ast, CoercionForm, CollationId, ColumnTypes, Datum, Expr, FunctionId,
@@ -312,32 +314,12 @@ impl ParseState<'_> {
     ) -> Result<Expr> {
         if let Some(lexpr) = &lexpr {
             if is_row_expr(lexpr) {
-                if let Expr::SubqueryResult {
-                    subquery_id,
-                    query_type: SubqueryType::RowValue { .. },
-                    ..
-                } = &rexpr
-                {
+                if let Some(columns) = rexpr.row_subquery_columns() {
                     // A ROWCOMPARE SubLink compares the row with the subquery's columns as with
                     // a row constructor: `(a, b) < (SELECT 1, 2)` is like `(a, b) < (1, 2)`.
-                    let columns = self.cx.subquery_columns(*subquery_id);
                     let largs = row_args(lexpr.clone());
-                    if largs.len() < columns.len() {
-                        return Err(Report::new(
-                            errcodes::ERRCODE_SYNTAX_ERROR,
-                            "subquery has too many columns",
-                        )
-                        .into());
-                    }
-                    if largs.len() > columns.len() {
-                        return Err(Report::new(
-                            errcodes::ERRCODE_SYNTAX_ERROR,
-                            "subquery has too few columns",
-                        )
-                        .into());
-                    }
-                    let rargs = subquery_columns_of_row(&rexpr, columns.len());
-                    return self.make_row_comparison_op(name, largs, rargs);
+                    check_sublink_column_count(largs.len(), columns.len())?;
+                    return self.make_row_comparison_op(name, largs, columns.collect());
                 }
                 if is_row_expr(&rexpr) {
                     let (largs, rargs) = (row_args(lexpr.clone()), row_args(rexpr));
@@ -1190,20 +1172,7 @@ impl ParseState<'_> {
                 })
             })
             .collect();
-        if left_list.len() < right_list.len() {
-            return Err(Report::new(
-                errcodes::ERRCODE_SYNTAX_ERROR,
-                "subquery has too many columns",
-            )
-            .into());
-        }
-        if left_list.len() > right_list.len() {
-            return Err(Report::new(
-                errcodes::ERRCODE_SYNTAX_ERROR,
-                "subquery has too few columns",
-            )
-            .into());
-        }
+        check_sublink_column_count(left_list.len(), right_list.len())?;
         let (mut comparisons, interpretation) =
             self.row_comparison_columns(opname, left_list, right_list)?;
         // `(a, b) = (x, y)` is `a = x AND b = y`, and `(a, b) <> (x, y)` is `a <> x OR b <> y`.
@@ -1225,6 +1194,16 @@ impl ParseState<'_> {
         }
         Ok((comparisons, any_column))
     }
+}
+
+/// The check in `transformSubLink` that the left side has one value for each subquery column.
+fn check_sublink_column_count(left: usize, columns: usize) -> Result<()> {
+    let message = match left.cmp(&columns) {
+        Ordering::Equal => return Ok(()),
+        Ordering::Less => "subquery has too many columns",
+        Ordering::Greater => "subquery has too few columns",
+    };
+    Err(Report::new(errcodes::ERRCODE_SYNTAX_ERROR, message).into())
 }
 
 /// Port of `transformSQLValueFunction`.
@@ -1297,29 +1276,6 @@ fn row_args(expr: Expr) -> Vec<Expr> {
         unreachable!("the caller checked that the node is a RowExpr");
     };
     args
-}
-
-/// Returns one node for each of the first `count` columns of a row subquery's result.
-/// Example: `(a, b) < (SELECT x, y ..)` compares `a` with column 0 and `b` with column 1.
-fn subquery_columns_of_row(subquery: &Expr, count: usize) -> Vec<Expr> {
-    (0..count)
-        .map(|index| {
-            let mut node = subquery.clone();
-            let Expr::SubqueryResult {
-                query_type:
-                    SubqueryType::RowValue {
-                        num_regs, column, ..
-                    },
-                ..
-            } = &mut node
-            else {
-                unreachable!("the caller checked that the node reads the row of a subquery");
-            };
-            *num_regs = 1;
-            *column = index;
-            node
-        })
-        .collect()
 }
 
 /// Splits an infix operator's OpExpr from `make_op` into its operator, function, operands,
