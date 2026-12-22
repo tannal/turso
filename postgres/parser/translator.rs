@@ -5007,7 +5007,16 @@ impl PostgreSQLTranslator {
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("MultiAssignRef missing source"))?;
         let expr = match &source.node {
-            Some(Node::RowExpr(row)) => self.translate_row(row)?,
+            Some(Node::RowExpr(row)) => match row.args.as_slice() {
+                // `SET (a) = ROW(DEFAULT)` sets the default, as `SET a = DEFAULT` does.
+                [value]
+                    if multi_assign.ncolumns == 1
+                        && matches!(value.node, Some(Node::SetToDefault(_))) =>
+                {
+                    ast::Expr::Default
+                }
+                _ => self.translate_row(row)?,
+            },
             Some(Node::SubLink(_)) => self.translate_expr(source)?,
             _ => return Err(ParseError::sqlstate(
                 ERRCODE_FEATURE_NOT_SUPPORTED,
