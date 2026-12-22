@@ -1643,3 +1643,28 @@ test explain-needs-the-privileges-on-the-columns-of-the-statement {
 expect error {
     permission denied for table t
 }
+
+# `(t).a` is the column a of the row of t, and the row needs the privilege on each column.
+test select-of-a-field-of-the-row-needs-the-privilege-on-each-column {
+    CREATE ROLE cp_row_field;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (id) ON t TO cp_row_field;
+    SET ROLE cp_row_field;
+    SELECT (t).id FROM t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-of-a-field-of-the-row-with-the-privilege-on-each-column {
+    CREATE ROLE cp_row_field_all;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a');
+    GRANT SELECT (id, s) ON t TO cp_row_field_all;
+    SET ROLE cp_row_field_all;
+    SELECT (t).id FROM t;
+}
+expect {
+    1
+}

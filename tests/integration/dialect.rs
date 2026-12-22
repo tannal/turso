@@ -3820,6 +3820,7 @@ mod typing {
                     // The row of each table has the type record.
                     ast::Unresolved::WholeRow {
                         table,
+                        refname: _refname,
                         source: _source,
                         row_id,
                         fields,

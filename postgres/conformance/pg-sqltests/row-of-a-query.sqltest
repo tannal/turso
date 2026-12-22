@@ -306,15 +306,12 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:row-field"
 test field-of-the-row-of-a-subquery {
     SELECT (s).a FROM (SELECT 1 AS a) s;
 }
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup t
 @compat-gap "syntax:whole-row"

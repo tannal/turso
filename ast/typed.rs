@@ -385,6 +385,7 @@ pub enum Unresolved {
     /// The row of table `table` of the query as one value: `t` or `t.*` in `SELECT to_json(t) FROM t`.
     /// No parser writes it. Name binding writes it when the dialect accepts the name
     /// (`DialectChecks::check_whole_row_reference`).
+    /// - `refname`: the name that the query gives `table`.
     /// - `source`: what `table` reads.
     /// - `row_id`: the bound row id of the table, when it has one.
     /// - `fields`: the bound columns, in the order of `SELECT t.*`.
@@ -392,6 +393,7 @@ pub enum Unresolved {
     ///   `SELECT to_json(s) FROM (SELECT 1 AS a, 2 AS a) s`.
     WholeRow {
         table: TableInternalId,
+        refname: String,
         source: RowSource,
         row_id: Option<Expr>,
         fields: Vec<Expr>,
@@ -409,6 +411,8 @@ pub enum Unresolved {
         base: Expr,
         indices: Vec<SubscriptIndex>,
     },
+    /// `(base).field`.
+    FieldSelect { base: Expr, field: String },
     /// `ARRAY(subquery)`.
     ArraySubLink(Box<Select>),
     /// A call in SQL's own syntax, such as `EXTRACT(f FROM x)`. It wraps the plain call. The typed
@@ -1479,7 +1483,9 @@ impl Unresolved {
                 visit(left);
                 visit(right);
             }
-            Unresolved::BooleanTest { arg, .. } | Unresolved::SqlSyntaxCall(arg) => visit(arg),
+            Unresolved::BooleanTest { arg, .. }
+            | Unresolved::FieldSelect { base: arg, .. }
+            | Unresolved::SqlSyntaxCall(arg) => visit(arg),
             Unresolved::Coalesce(args)
             | Unresolved::MinMax { args, .. }
             | Unresolved::Row(args)
@@ -1528,7 +1534,9 @@ impl Unresolved {
                 visit(left)?;
                 visit(right)?;
             }
-            Unresolved::BooleanTest { arg, .. } | Unresolved::SqlSyntaxCall(arg) => visit(arg)?,
+            Unresolved::BooleanTest { arg, .. }
+            | Unresolved::FieldSelect { base: arg, .. }
+            | Unresolved::SqlSyntaxCall(arg) => visit(arg)?,
             Unresolved::Coalesce(args)
             | Unresolved::MinMax { args, .. }
             | Unresolved::Row(args)
@@ -1595,7 +1603,7 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 15, "each variant needs a sample: {names:?}");
+        assert_eq!(names.len(), 16, "each variant needs a sample: {names:?}");
     }
 
     /// One value of each variant, with the number of its children. The children are
@@ -1669,6 +1677,7 @@ mod tests {
             (
                 Unresolved::WholeRow {
                     table: TableInternalId::from(0),
+                    refname: "t".into(),
                     source: RowSource::Query,
                     row_id: Some(m(1)),
                     fields: vec![m(2), m(3)],
@@ -1703,6 +1712,13 @@ mod tests {
                 },
                 4,
             ),
+            (
+                Unresolved::FieldSelect {
+                    base: m(1),
+                    field: "a".into(),
+                },
+                1,
+            ),
             (Unresolved::ArraySubLink(Box::new(subquery)), 0),
             (Unresolved::SqlSyntaxCall(m(1)), 1),
         ]
@@ -1725,6 +1741,7 @@ mod tests {
             Unresolved::BitString(_) => "BitString",
             Unresolved::SqlValueFunction { .. } => "SqlValueFunction",
             Unresolved::Subscript { .. } => "Subscript",
+            Unresolved::FieldSelect { .. } => "FieldSelect",
             Unresolved::ArraySubLink(_) => "ArraySubLink",
             Unresolved::SqlSyntaxCall(_) => "SqlSyntaxCall",
         }

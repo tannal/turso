@@ -26,6 +26,7 @@ use crate::functions::lsyscache::{
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::CoercionContext;
+use crate::typing::func::FuncDetailCode;
 use crate::typing::namespace::{get_collation_oid, QualifiedName};
 use crate::typing::nodes::{
     as_typed, dialect_type, expression_returns_set, for_each_child, for_each_child_mut,
@@ -234,12 +235,17 @@ impl ParseState<'_> {
                 row_id,
                 fields,
                 colnames,
-            } => self.transform_whole_row_ref(table, source, row_id, fields, colnames),
+                refname,
+            } => {
+                refuse_row_in_stored_expression(table, &refname)?;
+                self.transform_whole_row_ref(table, source, row_id, fields, colnames)
+            }
             Unresolved::BitString(text) => self.make_bit_string_const(&text),
             Unresolved::SqlValueFunction {
                 function,
                 precision,
             } => transform_sql_value_function(function, precision),
+            Unresolved::FieldSelect { base, field } => self.transform_field_selection(base, &field),
             Unresolved::Subscript { base, indices } => {
                 self.transform_container_subscripts(base, indices)
             }
@@ -301,17 +307,6 @@ impl ParseState<'_> {
                 .into());
             }
         };
-        // FIXME(pg-composite): PostgreSQL accepts the row of the table in a CHECK constraint or
-        // an index expression. The printer of stored expressions writes no whole-row Var
-        // (get_variable), and a stored row needs the dropped columns of the row type. Both
-        // replace this refusal. Example: `CREATE TABLE t (a int CHECK (t IS NOT NULL))`.
-        if table.is_self_table() {
-            return Err(Report::unsupported(format!(
-                "a reference to the row of table \"{}\" in a stored expression is not supported",
-                stored.name
-            ))
-            .into());
-        }
         // FIXME(pg-composite): the catalog of the typer has the relations of the main database
         // only, so a table that the engine stores for itself has no row type. A pg_class row for
         // each stored table replaces this refusal.
@@ -334,6 +329,95 @@ impl ParseState<'_> {
             colnames: None,
             ty: TypeId(reltype),
         }))
+    }
+
+    /// Port of the column case of `ParseFuncOrColumn`, with `ParseComplexProjection` and
+    /// `unknown_attribute`: `(base).field`. PostgreSQL makes a field of the row of a table of the
+    /// query the plain column, so `(t).a` is `t.a`.
+    fn transform_field_selection(&mut self, base: Expr, field: &str) -> Result<Expr> {
+        let mut row_name = None;
+        let base = match base {
+            Expr::Unresolved(node) => match *node {
+                Unresolved::WholeRow {
+                    table,
+                    refname,
+                    source,
+                    row_id,
+                    mut fields,
+                    colnames,
+                } => {
+                    refuse_row_in_stored_expression(table, &refname)?;
+                    if !self.is_scalar_function(&source)? {
+                        let mut found = (0..colnames.len()).filter(|&i| colnames[i] == field);
+                        match (found.next(), found.next()) {
+                            (Some(_), Some(_)) => {
+                                return Err(Report::new(
+                                    errcodes::ERRCODE_AMBIGUOUS_COLUMN,
+                                    format!("column reference \"{field}\" is ambiguous"),
+                                )
+                                .into())
+                            }
+                            (Some(index), None) => return Ok(fields.swap_remove(index)),
+                            (None, _) => row_name = Some(refname),
+                        }
+                    }
+                    self.transform_whole_row_ref(table, source, row_id, fields, colnames)?
+                }
+                other => unreachable!("the binder typed the value {other:?}"),
+            },
+            typed => typed,
+        };
+        let base_type = self.expr_type(&base)?;
+        // FIXME(pg-field-select): PostgreSQL calls the function `field` with the value, so
+        // `(t).row_to_json` is `row_to_json(t)`. The binder resolves only a call node, so the
+        // typer cannot return a call here. A binder that types a call which the typer writes
+        // replaces this refusal.
+        let function = self.func_get_detail(
+            QualifiedName::unqualified(field),
+            Some(&base),
+            &[base_type],
+            true,
+        )?;
+        if !matches!(
+            function.code,
+            FuncDetailCode::NotFound | FuncDetailCode::Multiple
+        ) {
+            return Err(Report::unsupported(format!(
+                "a call of the function {field} that is written as the field of a value is not supported"
+            ))
+            .into());
+        }
+        if let Some(table) = row_name {
+            return Err(Report::new(
+                errcodes::ERRCODE_UNDEFINED_COLUMN,
+                format!("column {table}.{field} does not exist"),
+            )
+            .into());
+        }
+        if base_type == RECORDOID || self.is_complex(base_type)? {
+            // FIXME(pg-field-select): PostgreSQL reads the field of a computed row with a
+            // FieldSelect node. The typed tree has none. Example: `(ROW(1, 2)).f1`.
+            return Err(Report::unsupported(
+                "the selection of a field of a composite value is not supported",
+            )
+            .into());
+        }
+        Err(Report::new(
+            errcodes::ERRCODE_WRONG_OBJECT_TYPE,
+            format!(
+                "column notation .{field} applied to type {}, which is not a composite type",
+                format_type_be(self, base_type)?
+            ),
+        )
+        .into())
+    }
+
+    /// Whether `source` is a function that returns no row type: its value is no row.
+    fn is_scalar_function(&self, source: &ast::RowSource) -> Result<bool> {
+        Ok(match source {
+            ast::RowSource::Function(function_type) => !type_is_rowtype(self, function_type.0)?,
+            ast::RowSource::Stored(_) | ast::RowSource::Query | ast::RowSource::Other => false,
+        })
     }
 
     /// Port of the ARRAY_SUBLINK case of `transformSubLink`. Returns an array of the column's
@@ -1188,6 +1272,23 @@ impl ParseState<'_> {
         }
         Ok(comparisons)
     }
+}
+
+/// Refuses the row of the table of a stored expression, such as a CHECK constraint. `refname` is
+/// the name of the table.
+fn refuse_row_in_stored_expression(table: ast::TableInternalId, refname: &str) -> Result<()> {
+    // FIXME(pg-stored-text): PostgreSQL accepts the row in a CHECK constraint, an index
+    // expression and a generated column of `(t).a`. It stores the expression as a tree. The
+    // engine stores the text, where a later column with the name of the table hides the row, and
+    // a rename of the table does not change the name. A stored tree replaces this refusal.
+    // Example: `CREATE TABLE t (a int CHECK (t IS NOT NULL))`.
+    if table.is_self_table() {
+        return Err(Report::unsupported(format!(
+            "a reference to the row of table \"{refname}\" in a stored expression is not supported"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 /// Port of `transformSQLValueFunction`.
