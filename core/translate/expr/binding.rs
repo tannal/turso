@@ -318,6 +318,9 @@ impl BindScope<'_> {
 
     /// Returns the clause's SQL name, such as `WHERE` or `GROUP BY`, when the scope knows it.
     fn clause_name(&self) -> Option<&'static str> {
+        if self.lateral {
+            return Some("FROM clause of their own query level");
+        }
         match self.completion {
             FinishMode::Place(
                 crate::dialect::ExprClauseKind::Condition { clause }
