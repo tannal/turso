@@ -51,6 +51,7 @@ impl TyperState {
         StatementTyperState {
             typer: self.clone(),
             params: Params { types: Vec::new() },
+            callers_paths: Vec::new(),
         }
     }
 }
@@ -81,9 +82,33 @@ pub(super) struct Params {
 pub(crate) struct StatementTyperState {
     pub(super) typer: TyperState,
     pub(super) params: Params,
+    /// The search paths that the bodies of SQL functions being bound replaced, innermost last.
+    callers_paths: Vec<SearchPath>,
 }
 
 impl StatementTyperState {
+    /// [turso_core::dialect::StatementTyper::enter_sql_body]. PostgreSQL stores the body of a
+    /// built-in function as a query tree that initdb made with pg_catalog on the search path,
+    /// and its body text names each object outside pg_catalog with its schema. The body of a
+    /// user's function is looked up with the caller's search path.
+    pub(crate) fn enter_sql_body(&mut self, function: Oid) {
+        let path = if function < turso_pg_catalog::FIRST_NORMAL_OBJECT_ID {
+            SearchPath::new(&[])
+        } else {
+            self.typer.path.clone()
+        };
+        self.callers_paths
+            .push(std::mem::replace(&mut self.typer.path, path));
+    }
+
+    /// [turso_core::dialect::StatementTyper::leave_sql_body].
+    pub(crate) fn leave_sql_body(&mut self) {
+        self.typer.path = self
+            .callers_paths
+            .pop()
+            .expect("each SQL body that is left was entered");
+    }
+
     /// Returns the [ParseState] that types one expression, which reads its columns from `cx`.
     pub(super) fn parse_state<'p>(&'p mut self, cx: &'p dyn ColumnTypes) -> ParseState<'p> {
         ParseState {
