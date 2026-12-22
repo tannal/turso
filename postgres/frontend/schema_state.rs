@@ -29,6 +29,7 @@ use crate::catalog_table::TOMBSTONE_TABLE_NAME;
 use crate::classes::{self, ClassCatalog};
 use crate::constraints::{self, ConstraintCatalog};
 use crate::depends::{self, DependCatalog};
+use crate::enum_labels::EnumLabels;
 use crate::function_catalog::{self, FunctionCatalog};
 use crate::indexes::{self, IndexKey};
 use crate::namespace::{self, acl::NamespaceAcls};
@@ -288,6 +289,7 @@ pub(crate) const RECOVERED_TABLES: &[&str] = &[
 pub(crate) fn apply_recovered_rows(
     schema: &mut Schema,
     rows: &[SchemaStateRow],
+    enum_labels: &Arc<EnumLabels>,
 ) -> turso_core::Result<()> {
     let mut state = match schema_state(schema) {
         Some(state) => state.clone(),
@@ -299,12 +301,17 @@ pub(crate) fn apply_recovered_rows(
                 roles: Arc::default(),
                 functions: Arc::default(),
                 namespace_acls: Arc::default(),
-                types: Arc::default(),
+                types: Arc::new(TypeCatalog::with_enum_labels(enum_labels.clone())),
                 depends: Arc::default(),
                 namespaces: Arc::default(),
                 typer: Arc::new(PgTyper::new(PgCatalog::default())),
             };
-            state.make_typer(PostgresDialect.default_namespaces().iter().copied());
+            state.make_typer(
+                PostgresDialect::default()
+                    .default_namespaces()
+                    .iter()
+                    .copied(),
+            );
             state
         }
     };

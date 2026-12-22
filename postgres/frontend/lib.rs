@@ -16,6 +16,7 @@ mod constraints;
 mod copy;
 mod depends;
 mod descriptions;
+mod enum_labels;
 mod environment;
 mod error;
 mod function_body;
