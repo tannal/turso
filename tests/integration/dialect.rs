@@ -3947,6 +3947,7 @@ mod typing {
                             affinity_str,
                             tests: _tests,
                             scan,
+                            match_false,
                         },
                 } => {
                     let [column] = context.subquery_columns(subquery_id)[..] else {
@@ -3987,6 +3988,7 @@ mod typing {
                                 value,
                             }],
                             scan,
+                            match_false,
                         },
                     };
                 }
