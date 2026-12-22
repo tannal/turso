@@ -400,6 +400,22 @@ fn translate_subquery_result_expr(
                 value: 0,
                 dest: target_register,
             });
+            // For NOT IN: empty ephemeral or no all-NULL row means TRUE (include)
+            // For IN: empty ephemeral or no all-NULL row means FALSE (skip)
+            let label_on_no_null = if *not_in {
+                label_include_row
+            } else {
+                label_skip_row
+            };
+
+            if !tests.is_empty() {
+                // A typed dialect does not compute the left side when the subquery has no row.
+                // Example: `1 / a IN (SELECT 1 WHERE false)` is false when `a` is 0.
+                program.emit_insn(Insn::Rewind {
+                    cursor_id: *cursor_id,
+                    pc_if_empty: label_on_no_null,
+                });
+            }
             let lhs_columns = in_operand_columns(lhs.as_ref().unwrap())?;
             let lhs_column_count = lhs_columns.len();
             let lhs_column_regs_start = program.alloc_registers(lhs_column_count);
@@ -444,14 +460,6 @@ fn translate_subquery_result_expr(
                     });
                 }
             }
-
-            // For NOT IN: empty ephemeral or no all-NULL row means TRUE (include)
-            // For IN: empty ephemeral or no all-NULL row means FALSE (skip)
-            let label_on_no_null = if *not_in {
-                label_include_row
-            } else {
-                label_skip_row
-            };
 
             if *not_in {
                 // NOT IN: skip row if value is found
