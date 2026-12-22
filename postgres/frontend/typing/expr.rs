@@ -322,20 +322,32 @@ impl ParseState<'_> {
     ) -> Result<Expr> {
         if let Some(lexpr) = &lexpr {
             if is_row_expr(lexpr) {
-                if matches!(
-                    rexpr,
-                    Expr::SubqueryResult {
-                        query_type: SubqueryType::RowValue { .. },
-                        ..
+                if let Expr::SubqueryResult {
+                    subquery_id,
+                    query_type: SubqueryType::RowValue { .. },
+                    ..
+                } = &rexpr
+                {
+                    // A ROWCOMPARE SubLink compares the row with the subquery's columns as with
+                    // a row constructor: `(a, b) < (SELECT 1, 2)` is like `(a, b) < (1, 2)`.
+                    let columns = self.cx.subquery_columns(*subquery_id);
+                    let largs = row_args(lexpr.clone());
+                    if largs.len() < columns.len() {
+                        return Err(Report::new(
+                            errcodes::ERRCODE_SYNTAX_ERROR,
+                            "subquery has too many columns",
+                        )
+                        .into());
                     }
-                ) {
-                    // FIXME(pg-row-compare): `(a, b) = (SELECT ...)` compares the row with every
-                    // column. Core's subquery node reads one column. A subquery node that
-                    // carries a comparison per column replaces this.
-                    return Err(Report::unsupported(
-                        "the comparison of a row with a subquery is not supported",
-                    )
-                    .into());
+                    if largs.len() > columns.len() {
+                        return Err(Report::new(
+                            errcodes::ERRCODE_SYNTAX_ERROR,
+                            "subquery has too few columns",
+                        )
+                        .into());
+                    }
+                    let rargs = subquery_columns_of_row(&rexpr, columns.len());
+                    return self.make_row_comparison_op(name, largs, rargs);
                 }
                 if is_row_expr(&rexpr) {
                     let (largs, rargs) = (row_args(lexpr.clone()), row_args(rexpr));
@@ -355,26 +367,31 @@ impl ParseState<'_> {
     ) -> Result<(Expr, Vec<InSubqueryColumnTest>)> {
         let columns = self.cx.subquery_columns(subquery_id);
         let is_row = is_row_expr(&lhs);
-        // Report a wrong column count first, as PostgreSQL does.
         let comparisons = self.in_subquery_comparisons(lhs, &columns)?;
-        if is_row {
-            // FIXME(pg-row-compare): `(a, b) IN (SELECT ...)` compares each field with one
-            // column. Core keeps the left side as one value and cannot read a row field by
-            // field. A row node that core can read replaces this.
-            return Err(Report::unsupported("IN of a row with a subquery is not supported").into());
-        }
-        let [comparison] = <[Expr; 1]>::try_from(comparisons)
-            .expect("one comparison for a left side that is not a row");
-        let (operator, function, left, value, _, input_collation) = op_parts(comparison);
-        Ok((
-            left,
-            vec![InSubqueryColumnTest {
+        let mut lefts = Vec::with_capacity(comparisons.len());
+        let mut tests = Vec::with_capacity(comparisons.len());
+        for comparison in comparisons {
+            let (operator, function, left, value, _, input_collation) = op_parts(comparison);
+            lefts.push(left);
+            tests.push(InSubqueryColumnTest {
                 operator,
                 function,
                 input_collation,
                 value,
-            }],
-        ))
+            });
+        }
+        let lhs = if is_row {
+            typed(Typed::Row {
+                args: lefts,
+                ty: TypeId(RECORDOID),
+                format: CoercionForm::ImplicitCast,
+            })
+        } else {
+            lefts
+                .pop()
+                .expect("one comparison for a left side that is not a row")
+        };
+        Ok((lhs, tests))
     }
 
     /// Port of `transformAExprDistinct`. `distinct` is true for IS DISTINCT FROM.
@@ -1179,8 +1196,17 @@ impl ParseState<'_> {
             )
             .into());
         }
-        let (mut comparisons, _) =
+        let (mut comparisons, interpretation) =
             self.row_comparison_columns(&OperatorName::unqualified("="), left_list, right_list)?;
+        if interpretation.is_some_and(|(cmptype, _)| cmptype != CompareType::Eq) {
+            // FIXME(pg-row-compare): `(a, b) IN (SELECT ..)` with an `=` operator that a btree
+            // family lists as `<>` or `<` fails with 0A000. PostgreSQL tests such rows with OR or
+            // with a RowCompareExpr. An IN probe that runs the test on each row would replace this.
+            return Err(Report::unsupported(
+                "IN of a row with a subquery by an operator that is not a btree equality is not supported",
+            )
+            .into());
+        }
         for comparison in &mut comparisons {
             self.assign_expr_collations(comparison)?;
         }
@@ -1258,6 +1284,29 @@ fn row_args(expr: Expr) -> Vec<Expr> {
         unreachable!("the caller checked that the node is a RowExpr");
     };
     args
+}
+
+/// Returns one node for each of the first `count` columns of a row subquery's result.
+/// Example: `(a, b) < (SELECT x, y ..)` compares `a` with column 0 and `b` with column 1.
+fn subquery_columns_of_row(subquery: &Expr, count: usize) -> Vec<Expr> {
+    (0..count)
+        .map(|index| {
+            let mut node = subquery.clone();
+            let Expr::SubqueryResult {
+                query_type:
+                    SubqueryType::RowValue {
+                        num_regs, column, ..
+                    },
+                ..
+            } = &mut node
+            else {
+                unreachable!("the caller checked that the node reads the row of a subquery");
+            };
+            *num_regs = 1;
+            *column = index;
+            node
+        })
+        .collect()
 }
 
 /// Splits an infix operator's OpExpr from `make_op` into its operator, function, operands,

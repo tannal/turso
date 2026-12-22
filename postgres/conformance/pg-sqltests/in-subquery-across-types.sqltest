@@ -54,6 +54,34 @@ expect {
     4|f|t
 }
 
+# One pair of float8 and float4 is enough for the whole row to need the loop.
+@setup floats
+test row-in-a-subquery-with-a-float4-column {
+    SELECT id, (d, 1) IN (SELECT r, 1 FROM g), (d, 1) NOT IN (SELECT r, 1 FROM g) FROM f ORDER BY id;
+    SELECT id, (1, d) IN (SELECT NULL::int, r FROM g), (2, d) IN (SELECT 1, r FROM g) FROM f ORDER BY id;
+    SELECT (2, 3) IN (SELECT 2, 3::float4), (2, 3) NOT IN (SELECT 3, 2::float4);
+}
+expect {
+    1|t|f
+    2|f|t
+    3||
+    4|t|f
+    1||f
+    2|f|f
+    3||f
+    4||f
+    t|t
+}
+
+# With no row in the subquery, the left side is not computed.
+@setup floats
+test row-in-an-empty-subquery-with-a-float4-column {
+    SELECT (d / 0, 1) IN (SELECT r, 1 FROM g WHERE false), (d / 0, 1) NOT IN (SELECT r, 1 FROM g WHERE false) FROM f WHERE id = 1;
+}
+expect {
+    f|t
+}
+
 # An index on either column does not change the result.
 @setup floats
 test float8-in-a-subquery-of-float4-with-indexes {
