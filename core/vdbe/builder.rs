@@ -2476,13 +2476,30 @@ impl ProgramBuilder {
     /// of the write to the parent table. An index cursor of the action reads the keys of
     /// an index on the foreign key columns. A table cursor reads rows, and it can scan the
     /// child table and compare the values of the foreign key columns.
-    pub(crate) fn mark_fk_action_cursors(&mut self) -> Result<(), alloc::TryReserveError> {
+    ///
+    /// `key_scan_table` is the child table when the caller of the action records a key
+    /// scan of its rows (see [`Insn::FkKeyScan`]). COMMIT then checks the new rows of that
+    /// table that can have the key, so the cursors on the table record nothing. The tables
+    /// of an action program are in one database, so the root page tells the table.
+    ///
+    /// A cursor that is marked already keeps its mark. So a scan of a check inside the
+    /// action that recorded a key scan of its own stays a [`FkRead::KeyScan`].
+    pub(crate) fn mark_fk_action_cursors(
+        &mut self,
+        key_scan_table: Option<&BTreeTable>,
+    ) -> Result<(), alloc::TryReserveError> {
         for (cursor_id, (_, cursor_type)) in self.cursor_ref.iter().enumerate() {
             if self.fk_reads.get(cursor_id).is_some() {
                 continue;
             }
             let read = match cursor_type {
                 CursorType::BTreeIndex(_) => FkRead::Probe,
+                CursorType::BTreeTable(table)
+                    if key_scan_table
+                        .is_some_and(|scanned| scanned.root_page == table.root_page) =>
+                {
+                    FkRead::KeyScan
+                }
                 CursorType::BTreeTable(_) => FkRead::Scan,
                 // These cursors do not read the rows of a child table for the action. They
                 // hold rows of the statement, or they keep an index method, a virtual
@@ -2918,6 +2935,7 @@ impl ProgramBuilder {
 pub(crate) struct FkReads {
     probes: BitSet,
     scans: BitSet,
+    key_scans: BitSet,
 }
 
 impl FkReads {
@@ -2928,6 +2946,8 @@ impl FkReads {
             Some(FkRead::Probe)
         } else if self.scans.get(cursor_id) {
             Some(FkRead::Scan)
+        } else if self.key_scans.get(cursor_id) {
+            Some(FkRead::KeyScan)
         } else {
             None
         }
@@ -2938,12 +2958,14 @@ impl FkReads {
         match read {
             FkRead::Probe => self.probes.set(cursor_id),
             FkRead::Scan => self.scans.set(cursor_id),
+            FkRead::KeyScan => self.key_scans.set(cursor_id),
         }
     }
 
     fn clear(&mut self, cursor_id: usize) {
         self.probes.clear(cursor_id);
         self.scans.clear(cursor_id);
+        self.key_scans.clear(cursor_id);
     }
 }
 

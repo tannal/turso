@@ -1277,16 +1277,23 @@ fn test_read_tracking_at_begin() {
         assert_eq!(ReadTracking::at_begin(mode), expected, "{mode:?}");
     }
     let checks = [ReadTracking::Off, ReadTracking::FkOnly].map(|tracking| {
-        [None, Some(FkRead::Probe), Some(FkRead::Scan)].map(|fk_read| tracking.range_check(fk_read))
+        [
+            None,
+            Some(FkRead::Probe),
+            Some(FkRead::Scan),
+            Some(FkRead::KeyScan),
+        ]
+        .map(|fk_read| tracking.range_check(fk_read))
     });
     assert_eq!(
         checks,
         [
-            [None, None, None],
+            [None, None, None, None],
             [
                 None,
                 Some(RangeCheck::Existence),
-                Some(RangeCheck::Versions)
+                Some(RangeCheck::Versions),
+                None
             ],
         ]
     );

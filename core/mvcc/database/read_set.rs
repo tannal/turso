@@ -7,13 +7,17 @@
 //!
 //! A probe reads the keys that are equal to one key. The transaction keeps each probed
 //! key once and never makes it wider. A transaction probes a few keys for each row that
-//! it writes, so the probed keys grow with its write set and need no limit. The limits
-//! below are for the other ranges, the walks of more than one key.
+//! it writes, so the probed keys grow with its write set and need no limit: COMMIT looks
+//! up each of them. The limits below are for the other ranges, the walks of more than
+//! one key, and for the keys of key scans, which COMMIT compares with each new row.
 
 use crate::mvcc::database::{MVTableId, RowKey};
+use crate::numeric::Numeric;
 use crate::translate::plan::IterationDirection;
+use crate::types::{ImmutableRecordRef, Value, ValueRef};
 use crate::{turso_assert, TransactionMode};
 use rustc_hash::FxHashMap as HashMap;
+use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::ops::Bound;
@@ -22,7 +26,8 @@ use std::ops::Bound;
 /// transaction.
 const MAX_RANGES_PER_CURSOR: usize = 128;
 /// The most ranges of more than one key that a transaction keeps for one table or index
-/// and check. Past it, the transaction records the whole table.
+/// and check, and the most keys that it keeps for the key scans of one table. Past it,
+/// the transaction records the whole table.
 pub(super) const MAX_RANGES_PER_TABLE: usize = 1024;
 
 /// Which reads the cursors of a transaction record. The transaction decides it once,
@@ -52,7 +57,7 @@ impl ReadTracking {
     /// None when it does not read for one.
     pub(in crate::mvcc) fn range_check(self, fk_read: Option<FkRead>) -> Option<RangeCheck> {
         match (self, fk_read) {
-            (Self::Off, _) | (Self::FkOnly, None) => None,
+            (Self::Off, _) | (Self::FkOnly, None | Some(FkRead::KeyScan)) => None,
             (Self::FkOnly, Some(FkRead::Probe)) => Some(RangeCheck::Existence),
             (Self::FkOnly, Some(FkRead::Scan)) => Some(RangeCheck::Versions),
         }
@@ -71,6 +76,10 @@ pub(crate) enum FkRead {
     /// scan of a child table without an index on those columns does. A change of such a
     /// value keeps the key of the row, so only a check of its versions finds it.
     Scan,
+    /// The cursor reads the child rows of a key, and the transaction records that key as
+    /// a [`KeyScan`]. COMMIT checks the new rows that can have the key, so the cursor
+    /// records nothing.
+    KeyScan,
 }
 
 /// What COMMIT checks in a recorded range.
@@ -279,6 +288,100 @@ fn upper_reaches(hi: &Bound<RowKey>, lo: &Bound<RowKey>) -> bool {
 #[derive(Debug, Default)]
 pub(in crate::mvcc) struct TxReadSet {
     tables: HashMap<(MVTableId, RangeCheck), TableRanges>,
+    /// The reads of the child rows of parent keys, for each child table that has no index
+    /// on the columns of the foreign key.
+    key_scans: HashMap<MVTableId, Vec<KeyScan>>,
+}
+
+/// A read of the rows of a table whose foreign key columns are equal to a key: the child
+/// rows of a parent key. A check or an action of a write to a parent row reads them so
+/// when the child table has no index on the columns, with a scan of the table. COMMIT
+/// fails when another transaction added a row that can have one of the keys and that is
+/// still there, and not for each change of the table.
+#[derive(Debug)]
+pub(super) struct KeyScan {
+    columns: Box<[KeyScanColumn]>,
+    /// The keys, each with one value for each column.
+    keys: Vec<Box<[Value]>>,
+}
+
+impl KeyScan {
+    /// Whether the row `rowid` with the record `record` can have one of the keys in the
+    /// columns.
+    pub(super) fn may_match(&self, rowid: i64, record: &ImmutableRecordRef<'_>) -> bool {
+        // Reads each column of the row once, and not once for each key.
+        let row: SmallVec<[Option<ValueRef<'_>>; 4]> = self
+            .columns
+            .iter()
+            .map(|column| column.value(rowid, record))
+            .collect();
+        self.keys.iter().any(|key| {
+            self.columns
+                .iter()
+                .zip(&row)
+                .zip(key.iter())
+                .all(|((column, value), key)| column.may_be_equal(*value, key))
+        })
+    }
+}
+
+/// A foreign key column of a child table in a [`KeyScan`]. The comparison of the foreign
+/// key has the SQLite order of values (`CollationSeq::Text`), with an affinity and a
+/// text collation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyScanColumn {
+    /// Where a row has its value of the column.
+    pub(crate) source: KeyScanSource,
+    /// Whether the comparison compares two numbers by their value: its affinity is not
+    /// TEXT, which converts a number to a text.
+    pub(crate) numbers_compare_by_value: bool,
+    /// Whether the comparison compares two texts by their bytes: its collation is
+    /// BINARY, and its affinity converts no text to a number.
+    pub(crate) texts_compare_by_bytes: bool,
+}
+
+/// Where a row has its value of a [`KeyScanColumn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyScanSource {
+    /// The rowid: the column is the INTEGER PRIMARY KEY.
+    Rowid,
+    /// The field with this index of the record.
+    Field(usize),
+}
+
+impl KeyScanColumn {
+    /// The value of the column in the row `rowid` with the record `record`, or None when
+    /// the record does not hold it: a row from before ALTER TABLE ADD COLUMN has the
+    /// default of the column.
+    fn value<'a>(&self, rowid: i64, record: &'a ImmutableRecordRef<'_>) -> Option<ValueRef<'a>> {
+        match self.source {
+            KeyScanSource::Rowid => Some(ValueRef::Numeric(Numeric::Integer(rowid))),
+            KeyScanSource::Field(index) => record.get_value_opt(index),
+        }
+    }
+
+    /// Whether `value`, the value of the column in a row (see [`Self::value`]), can be
+    /// equal to `key`, as the comparison of the foreign key sees them. It decides the
+    /// pairs that the comparison opcodes compare without a conversion: two integers, two
+    /// numbers or two texts as the fields of the column say, and two blobs. Each other
+    /// pair of values can be equal: an affinity can convert one of them, and a collation
+    /// can take different texts as equal.
+    fn may_be_equal(&self, value: Option<ValueRef<'_>>, key: &Value) -> bool {
+        match (value, key) {
+            // A NULL child key references no parent row, and no value is equal to NULL.
+            (Some(ValueRef::Null), _) | (_, Value::Null) => false,
+            (Some(ValueRef::Numeric(value)), Value::Numeric(key)) => match (value, key) {
+                (Numeric::Integer(value), Numeric::Integer(key)) => value == *key,
+                _ if self.numbers_compare_by_value => value.cmp(key) == Ordering::Equal,
+                _ => true,
+            },
+            (Some(ValueRef::Text(value)), Value::Text(key)) if self.texts_compare_by_bytes => {
+                value.as_str() == key.as_str()
+            }
+            (Some(ValueRef::Blob(value)), Value::Blob(key)) => value == key.as_slice(),
+            _ => true,
+        }
+    }
 }
 
 /// The keys of one table or index that COMMIT checks.
@@ -362,6 +465,65 @@ impl TxReadSet {
             };
             (table_id, check, ranges)
         })
+    }
+
+    /// Records that the transaction read the rows of `table_id` whose `columns` are equal
+    /// to `key`. Past [`MAX_RANGES_PER_TABLE`] keys, the transaction reads the whole
+    /// table, because COMMIT compares each new row of the table with each key.
+    pub(in crate::mvcc) fn key_scan(
+        &mut self,
+        table_id: MVTableId,
+        columns: &[KeyScanColumn],
+        key: Box<[Value]>,
+    ) {
+        let whole_table = (table_id, RangeCheck::Versions);
+        if self
+            .tables
+            .get(&whole_table)
+            .is_some_and(|table| table.whole_table)
+        {
+            return;
+        }
+        let scans = self.key_scans.entry(table_id).or_default();
+        let keys: usize = scans.iter().map(|scan| scan.keys.len()).sum();
+        let scan = match scans.iter().position(|scan| *scan.columns == *columns) {
+            Some(index) => &mut scans[index],
+            None => {
+                scans.push(KeyScan {
+                    columns: columns.into(),
+                    keys: Vec::new(),
+                });
+                scans.last_mut().expect("the scan was pushed")
+            }
+        };
+        // The check and the action of one parent row read the same key one after the
+        // other.
+        if scan.keys.last() == Some(&key) {
+            return;
+        }
+        if keys < MAX_RANGES_PER_TABLE {
+            scan.keys.push(key);
+        } else {
+            self.key_scans.remove(&table_id);
+            self.tables.entry(whole_table).or_default().read_whole();
+        }
+    }
+
+    /// Each table of which the transaction read the child rows of keys, with these reads.
+    pub(super) fn key_scans(&self) -> impl Iterator<Item = (MVTableId, &[KeyScan])> + '_ {
+        self.key_scans
+            .iter()
+            .map(|(&table_id, scans)| (table_id, scans.as_slice()))
+    }
+
+    /// The number of keys of which the transaction read the child rows with a scan.
+    #[cfg(any(test, debug_assertions))]
+    pub(super) fn key_scan_count(&self) -> usize {
+        self.key_scans
+            .values()
+            .flatten()
+            .map(|scan| scan.keys.len())
+            .sum()
     }
 
     /// The number of probed keys and ranges with `check` that closed cursors recorded. A

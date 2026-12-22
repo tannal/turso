@@ -5,7 +5,7 @@ use super::{
     build_program, new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts,
 };
 use crate::alloc::StatementAllocationSite;
-use crate::mvcc::database::read_set::FkRead;
+use crate::mvcc::database::read_set::{FkRead, KeyScanColumn, KeyScanSource};
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::{
     delete::{
@@ -431,7 +431,22 @@ where
         .iter()
         .any(|column| child_tbl.columns()[column.child_pos].is_virtual_generated());
 
-    let ccur = open_read_table(program, child_tbl, database_id, Some(FkRead::Scan))?;
+    // With a key scan, COMMIT checks the new rows of the child table that can have the
+    // key, and the cursor records nothing. Without one, the cursor records that the scan
+    // read the whole table.
+    let key_scan = key_scan_columns(program, fk_ref, database_id)?;
+    let scan_read = match key_scan {
+        Some(_) => FkRead::KeyScan,
+        None => FkRead::Scan,
+    };
+    let ccur = open_read_table(program, child_tbl, database_id, Some(scan_read))?;
+    if let Some(columns) = key_scan {
+        program.emit_insn(Insn::FkKeyScan {
+            cursor_id: ccur,
+            key_start_reg: parent_key_start,
+            columns,
+        });
+    }
     let done = program.allocate_label();
     program.emit_insn(Insn::Rewind {
         cursor_id: ccur,
@@ -1840,6 +1855,10 @@ const FK_SUBPROGRAM_OPTS: ProgramBuilderOpts = ProgramBuilderOpts::new(2, 32, 4)
 /// This is required for self-referential cascades and foreign-key cycles. In
 /// both cases, the generated action SQL can fire the same action again before
 /// the first action program has finished compiling.
+///
+/// `key_scan_table` is the child table when the caller recorded a key scan of
+/// its rows (see [ProgramBuilder::mark_fk_action_cursors]).
+#[expect(clippy::too_many_arguments)]
 fn emit_fk_action_subprogram(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -1848,6 +1867,7 @@ fn emit_fk_action_subprogram(
     ctx: &FkActionContext,
     foreign_key: Arc<ForeignKey>,
     description: &'static str,
+    key_scan_table: Option<&BTreeTable>,
 ) -> Result<()> {
     let parent_change = ctx.parent_change();
     let shared = Rc::clone(&resolver.fork_shared);
@@ -1898,7 +1918,7 @@ fn emit_fk_action_subprogram(
                 &BindScope::default(),
             )
         })?;
-        subprogram_builder.mark_fk_action_cursors()?;
+        subprogram_builder.mark_fk_action_cursors(key_scan_table)?;
         subprogram_builder.epilogue(resolver.schema());
         let built = build_program(subprogram_builder, connection, true, description)?;
         let prepared = built.prepared().clone();
@@ -2152,6 +2172,38 @@ fn fire_fk_action(
     let db_name = child_namespace_name(resolver, fk_ref, database_id);
     let (stmt, description) =
         generate_fk_action_stmt(fk_ref, action, parent_change, db_name.as_deref())?;
+    // Without an index on the child key, the action scans the child table for the rows
+    // of the OLD key. With a key scan, COMMIT checks the new rows of the child table that
+    // can have that key, and the cursors of the action on the child table record nothing.
+    let key_scan = match child_index_for_fk(resolver, database_id, fk_ref) {
+        Some(_) => None,
+        None => key_scan_columns(program, fk_ref, database_id)?,
+    };
+    let key_scan_table = key_scan.is_some().then_some(&*fk_ref.child_table);
+    if let Some(columns) = key_scan {
+        let key_start_reg = program.alloc_registers(columns.len());
+        for (i, &old_key_reg) in ctx.old_key_registers.iter().enumerate() {
+            program.emit_insn(Insn::Copy {
+                src_reg: old_key_reg,
+                dst_reg: key_start_reg + i,
+                extra_amount: 0,
+            });
+        }
+        let child_cursor = open_read_table(
+            program,
+            &fk_ref.child_table,
+            database_id,
+            Some(FkRead::KeyScan),
+        )?;
+        program.emit_insn(Insn::FkKeyScan {
+            cursor_id: child_cursor,
+            key_start_reg,
+            columns,
+        });
+        program.emit_insn(Insn::Close {
+            cursor_id: child_cursor,
+        });
+    }
     emit_fk_action_subprogram(
         program,
         resolver,
@@ -2160,7 +2212,63 @@ fn fire_fk_action(
         ctx,
         fk_ref.fk.clone(),
         description,
+        key_scan_table,
     )
+}
+
+/// The foreign key columns of `fk_ref` for an [Insn::FkKeyScan] of the child rows of a
+/// key, or None when COMMIT cannot check these rows one by one. Without a key scan, a
+/// scan of the child table records that it read the whole table.
+///
+/// COMMIT compares the stored values of a new child row with the key, as the comparison
+/// opcodes do without a conversion. So each child column must be the rowid or a stored
+/// column, the key must compare stored values, and the comparison must have the SQLite
+/// order of values: the comparison function of a typed dialect can compare stored values
+/// in another way.
+fn key_scan_columns(
+    program: &ProgramBuilder,
+    fk_ref: &ResolvedFkRef,
+    database_id: usize,
+) -> Result<Option<Box<[KeyScanColumn]>>> {
+    // Only an MVCC transaction checks its reads. The attached databases have the journal
+    // mode of the main database, and the temp database never uses MVCC.
+    if !program.is_mvcc_enabled() || database_id == crate::TEMP_DB_ID {
+        return Ok(None);
+    }
+    let child_table = &fk_ref.child_table;
+    if !child_table.has_rowid {
+        return Ok(None);
+    }
+    let mut columns = Vec::new();
+    columns.try_reserve_exact(fk_ref.columns.len())?;
+    for column in fk_ref.columns.iter() {
+        match &column.comparison {
+            ForeignKeyComparison::StoredValues => {}
+            ForeignKeyComparison::CastChildToType { .. } => return Ok(None),
+        }
+        // A child key matches a parent key when they compare equal under the collation
+        // of the parent column.
+        let collation = &column.parent.collation;
+        match collation {
+            CollationSeq::Text(_) => {}
+            CollationSeq::Dialect(_) => return Ok(None),
+        }
+        let child_column = &child_table.columns()[column.child_pos];
+        let source = if child_column.is_rowid_alias() {
+            KeyScanSource::Rowid
+        } else if child_column.is_virtual_generated() {
+            return Ok(None);
+        } else {
+            KeyScanSource::Field(child_table.logical_to_physical_column(column.child_pos))
+        };
+        let affinity = column.comparison_affinity;
+        columns.push(KeyScanColumn {
+            source,
+            numbers_compare_by_value: affinity != crate::vdbe::affinity::Affinity::Text,
+            texts_compare_by_bytes: *collation == CollationSeq::BINARY && !affinity.is_numeric(),
+        });
+    }
+    Ok(Some(columns.into_boxed_slice()))
 }
 
 /// A prepared foreign key step to run after a parent row is deleted: either
