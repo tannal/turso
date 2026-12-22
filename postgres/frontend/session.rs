@@ -1036,6 +1036,10 @@ fn tx_state_post_run(
         // PostgreSQL warns when no transaction block is open.
         TxRole::Commit | TxRole::Rollback => {
             Arc::new(move |result: crate::Result<()>| match result {
+                Ok(()) => {
+                    commit_enum_labels(&conn);
+                    Ok(())
+                }
                 Err(ref e) if is_no_active_tx_error(e) => {
                     tx.warn(Warning {
                         sqlstate: "25P01",
@@ -1070,11 +1074,26 @@ fn tx_state_post_run(
                 Arc::new(move |result: crate::Result<()>| {
                     result?;
                     tx.savepoint_released(&conn, &name);
+                    // A SAVEPOINT outside a transaction block starts a transaction.
+                    commit_enum_labels(&conn);
                     Ok(())
                 })
             }
             _ => Arc::new(|result| result),
         },
+    }
+}
+
+/// After a statement that can end a transaction: if it did, all connections can use the enum
+/// labels that the transaction added.
+fn commit_enum_labels(conn: &Connection) {
+    if conn.get_auto_commit() {
+        conn.with_schema(turso_core::MAIN_DB_ID, |schema| {
+            crate::schema_state::schema_state(schema)
+                .expect("a connection that ran a statement has the schema state of the frontend")
+                .types
+                .commit_enum_labels()
+        });
     }
 }
 
@@ -1473,6 +1492,7 @@ impl DeferredExecution {
                 self.savepoint_open = false;
                 if self.phase == Release {
                     self.work.as_ref().unwrap().complete(inner);
+                    commit_enum_labels(&self.pg_conn.conn);
                 }
                 Done
             }
@@ -1720,18 +1740,6 @@ impl DeferredOperation {
                     FrontendStmt::TypeCatalog(stmt) => {
                         if conn.is_tx_read_only() {
                             return Err(LimboError::ReadOnly);
-                        }
-                        // FIXME(pg-user-types): PostgreSQL accepts ADD VALUE in a transaction
-                        // block, and fails with 55P04 only when the block uses the new label.
-                        // This frontend fails with 0A000 for ADD VALUE in a block.
-                        if matches!(stmt.stmt, PgTypeStmt::AddEnumValue { .. })
-                            && !conn.get_auto_commit()
-                        {
-                            return Err(sqlstate_error(
-                                ERRCODE_FEATURE_NOT_SUPPORTED,
-                                "ALTER TYPE ... ADD VALUE inside a transaction block is not supported",
-                                None,
-                            ));
                         }
                         vec![ast_statement(ast::Stmt::DialectCatalog {
                             sql: stmt.sql.clone(),

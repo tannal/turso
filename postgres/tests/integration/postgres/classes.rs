@@ -1885,6 +1885,45 @@ fn a_bound_value_can_be_a_label_that_another_connection_added(db: TempDatabase) 
     );
 }
 
+/// No connection can use a label before the transaction that adds it commits. After that every
+/// connection can.
+#[turso_macros::test(mvcc)]
+fn a_label_that_a_transaction_adds_is_used_by_each_connection_after_the_commit(db: TempDatabase) {
+    use super::cross_schema_foreign_keys::rows;
+    let first = db.connect_postgres();
+    let second = db.connect_postgres();
+    let run = |conn: &turso_pg::PgConnection, sql: &str| conn.execute(sql).unwrap();
+    let insert_meh = "INSERT INTO t VALUES ('meh')";
+    let sqlstate = |conn: &turso_pg::PgConnection| conn.execute(insert_meh).unwrap_err().sqlstate;
+
+    run(&first, "CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    run(&first, "CREATE TABLE t (m mood)");
+    run(&first, "CREATE INDEX t_m ON t (m)");
+    run(&first, "INSERT INTO t VALUES ('ok'), ('sad')");
+
+    run(&first, "BEGIN");
+    run(&first, "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'");
+    assert_eq!(sqlstate(&second), "22P02");
+    assert_eq!(sqlstate(&first), "55P04");
+    run(&first, "ROLLBACK");
+    assert_eq!(sqlstate(&first), "22P02");
+    assert_eq!(sqlstate(&second), "22P02");
+
+    run(&first, "BEGIN");
+    run(&first, "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'");
+    run(&first, "COMMIT");
+    run(&second, "BEGIN");
+    run(&second, insert_meh);
+    run(&second, "COMMIT");
+    run(&first, insert_meh);
+    for conn in [&first, &second] {
+        assert_eq!(
+            rows(conn, "SELECT m::text AS label FROM t ORDER BY m"),
+            "sad ; meh ; meh ; ok"
+        );
+    }
+}
+
 fn label_oid(conn: &turso_pg::PgConnection, label: &str) -> Option<i64> {
     oids_of(
         conn,

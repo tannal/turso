@@ -279,6 +279,13 @@ impl TypeCatalog {
         &self.enum_labels
     }
 
+    /// Lets every transaction use the enum labels of this catalog. The caller has no open
+    /// transaction, so this catalog has only committed rows.
+    pub(crate) fn commit_enum_labels(&self) {
+        self.enum_labels
+            .commit(|oid| self.by_oid.contains_key(&oid) || self.label_types.contains_key(&oid));
+    }
+
     fn type_of_label(&self, oid: Oid) -> Option<Oid> {
         self.label_types.get(&oid).copied()
     }
@@ -1747,6 +1754,20 @@ fn emit_add_enum_value(
         }
         return Err(label_exists(label));
     }
+    // FIXME(pg-oid-counter): PostgreSQL accepts this, and the transaction can use the label.
+    // Here ROLLBACK TO SAVEPOINT gives the oid of the label to the next label, which can have
+    // another place. A deleted index key can still have that oid, and would then change its
+    // place in the index. An oid counter that a rollback does not set back replaces this.
+    if state.types.enum_labels.is_uncommitted(stored.oid) {
+        return Err(sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            format!(
+                "ALTER TYPE ... ADD VALUE for {}, which this transaction created, is not supported",
+                format_type(ctx.connection, state, stored.oid)?
+            ),
+            None,
+        ));
+    }
     let sort_order = new_label_sort_order(labels, neighbor)?;
     // The new oid is the largest, so it sorts right unless an even label sorts after
     // it. Then it gets an odd oid, and enum_cmp compares by sort order.
@@ -2237,6 +2258,7 @@ impl CatalogApply for EnumCreated {
             let types = Arc::make_mut(&mut state.types);
             types.add_type(enum_type)?;
             types.add_type(array_type)?;
+            types.enum_labels.set_uncommitted(type_oid, true);
             for (position, (label, &oid)) in self.labels.iter().zip(&oids[2..]).enumerate() {
                 types.add_label(
                     type_oid,
@@ -2246,6 +2268,7 @@ impl CatalogApply for EnumCreated {
                         label: label.clone(),
                     },
                 )?;
+                types.enum_labels.set_uncommitted(oid, false);
             }
             Ok(())
         })
@@ -2399,14 +2422,17 @@ impl CatalogApply for EnumLabelAdded {
     fn apply(&self, schema: &mut Schema, values: &[Value]) -> turso_core::Result<()> {
         let oid = written_oids(values, 1, "ALTER TYPE")?[0];
         change_schema_state(schema, |state| {
-            Arc::make_mut(&mut state.types).add_label(
+            let types = Arc::make_mut(&mut state.types);
+            types.add_label(
                 self.type_oid,
                 EnumLabel {
                     oid,
                     sort_order: self.sort_order,
                     label: self.label.clone(),
                 },
-            )
+            )?;
+            types.enum_labels.set_uncommitted(oid, true);
+            Ok(())
         })
     }
 }
