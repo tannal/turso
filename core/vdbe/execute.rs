@@ -5653,110 +5653,99 @@ pub(super) fn op_auto_commit(
         }
     };
 
-    // BEGIN disables autocommit; COMMIT/ROLLBACK enables it. Anything else (BEGIN within a txn,
-    // or COMMIT/ROLLBACK without one) is invalid.
-    let valid_transition = matches!(
-        (&tx_op, had_autocommit),
-        (TxOp::Begin, true) | (TxOp::Commit | TxOp::Rollback, false)
-    );
-
-    if valid_transition {
-        if matches!(tx_op, TxOp::Commit | TxOp::Rollback)
-            && conn.n_active_writes.load(Ordering::SeqCst) > 0
-        {
-            return Err(LimboError::StatementsInProgress(match tx_op {
-                TxOp::Commit => "cannot commit transaction",
-                TxOp::Rollback => "cannot rollback transaction",
-                TxOp::Begin => unreachable!("guard only matches Commit | Rollback"),
-            })
-            .into());
-        }
-
-        match tx_op {
-            TxOp::Rollback => {
-                if let Some(mv_store) = mv_store.as_ref() {
-                    if let Some(tx_id) = conn.get_mv_tx_id() {
-                        mv_store.rollback_tx(tx_id, pager.clone(), &conn, MAIN_DB_ID);
-                    }
-                    pager.end_read_tx();
-                    conn.rollback_attached_mvcc_txs(true);
-                } else {
-                    pager.rollback_tx(&conn);
+    match tx_op {
+        TxOp::Rollback => {
+            if had_autocommit {
+                return Err(LimboError::NoActiveTransaction { op: "rollback" }.into());
+            }
+            if conn.n_active_writes.load(Ordering::SeqCst) > 0 {
+                return Err(LimboError::StatementsInProgress("cannot rollback transaction").into());
+            }
+            if let Some(mv_store) = mv_store.as_ref() {
+                if let Some(tx_id) = conn.get_mv_tx_id() {
+                    mv_store.rollback_tx(tx_id, pager.clone(), &conn, MAIN_DB_ID);
                 }
-                conn.rollback_attached_wal_txns();
-                conn.rollback_temp_schema();
+                pager.end_read_tx();
+                conn.rollback_attached_mvcc_txs(true);
+            } else {
+                pager.rollback_tx(&conn);
+            }
+            conn.rollback_attached_wal_txns();
+            conn.rollback_temp_schema();
+            vtab_rollback_all(&conn)?;
+            conn.index_methods_on_transaction_rolled_back();
+            if let Some(hooks) = conn.hooks() {
+                hooks.transaction_rolled_back(&conn);
+            }
+            conn.set_tx_state(TransactionState::None);
+            conn.auto_commit.store(true, Ordering::SeqCst);
+            conn.set_tx_read_only(false);
+            conn.set_cdc_transaction_id(-1);
+        }
+        TxOp::Commit => {
+            if had_autocommit {
+                return Err(LimboError::NoActiveTransaction { op: "commit" }.into());
+            }
+            if conn.n_active_writes.load(Ordering::SeqCst) > 0 {
+                return Err(LimboError::StatementsInProgress("cannot commit transaction").into());
+            }
+            if conn.tx_is_poisoned() {
+                // A write statement inside BEGIN was reset/dropped before
+                // it reached Done, and there was no statement savepoint to
+                // undo only that statement. Letting COMMIT proceed would
+                // persist a partial statement, so COMMIT rolls back the
+                // whole transaction and reports the abandoned write.
+                conn.rollback_manual_txn_cleanup(pager, true);
                 vtab_rollback_all(&conn)?;
-                conn.index_methods_on_transaction_rolled_back();
-                if let Some(hooks) = conn.hooks() {
-                    hooks.transaction_rolled_back(&conn);
-                }
-                conn.set_tx_state(TransactionState::None);
-                conn.auto_commit.store(true, Ordering::SeqCst);
-                conn.set_tx_read_only(false);
-                conn.set_cdc_transaction_id(-1);
+                return Err(LimboError::TxError(
+                    "cannot commit - an unfinished write statement was abandoned".to_string(),
+                )
+                .into());
             }
-            TxOp::Commit => {
-                if conn.tx_is_poisoned() {
-                    // A write statement inside BEGIN was reset/dropped before
-                    // it reached Done, and there was no statement savepoint to
-                    // undo only that statement. Letting COMMIT proceed would
-                    // persist a partial statement, so COMMIT rolls back the
-                    // whole transaction and reports the abandoned write.
-                    conn.rollback_manual_txn_cleanup(pager, true);
-                    vtab_rollback_all(&conn)?;
-                    return Err(LimboError::TxError(
-                        "cannot commit - an unfinished write statement was abandoned".to_string(),
-                    )
-                    .into());
-                }
-                // Pre-check deferred FKs; leave tx open and do NOT clear violations
-                check_deferred_fk_on_commit(&conn)?;
-                vtab_commit_all(&conn)?;
-                conn.auto_commit.store(true, Ordering::SeqCst);
-                conn.set_tx_read_only(false);
-                state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
-            }
-            TxOp::Begin => {
-                turso_assert!(
-                    !conn.tx_is_poisoned(),
-                    "rollback-only marker leaked outside an explicit transaction"
-                );
-                if *concurrent && mv_store.is_none() {
-                    return Err(LimboError::TxError(
-                        "Concurrent transaction mode is only supported when MVCC is enabled"
-                            .to_string(),
-                    )
-                    .into());
-                }
-                // BEGIN IMMEDIATE/EXCLUSIVE: Insn::Transaction runs before us and
-                // already advanced the state to Write; leave it alone. For BEGIN
-                // DEFERRED and BEGIN CONCURRENT no Transaction instruction precedes
-                // AutoCommit, so state is None here unless a SELECT is still active
-                // (state = Read) from a prior autocommit query on the same connection.
-                //
-                // Only move to Pending in MVCC mode. In WAL-only mode a deferred
-                // BEGIN has no snapshot to defer; keeping the state at None
-                // preserves the pre-existing behavior and lets schema-reload
-                // checks that gate on None continue to work.
-                if conn.get_tx_state() == TransactionState::None && mv_store.is_some() {
-                    conn.set_tx_state(TransactionState::Pending {
-                        concurrent: *concurrent,
-                    });
-                }
-                // Write: set by Transaction opcode for BEGIN IMMEDIATE/EXCLUSIVE; leave as-is.
-                // Read: a SELECT in autocommit mode is still open; leave as-is — the
-                //       next write inside the explicit transaction will upgrade to Write.
-                conn.start_explicit_transaction(pager.io.current_time_wall_clock());
-                conn.set_tx_read_only(*read_only);
-                return Ok(InsnFunctionStepResult::Done);
-            }
+            // Pre-check deferred FKs; leave tx open and do NOT clear violations
+            check_deferred_fk_on_commit(&conn)?;
+            vtab_commit_all(&conn)?;
+            conn.auto_commit.store(true, Ordering::SeqCst);
+            conn.set_tx_read_only(false);
+            state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
         }
-    } else {
-        return match &tx_op {
-            TxOp::Begin => Err(LimboError::TransactionAlreadyActive.into()),
-            TxOp::Commit => Err(LimboError::NoActiveTransaction { op: "commit" }.into()),
-            TxOp::Rollback => Err(LimboError::NoActiveTransaction { op: "rollback" }.into()),
-        };
+        TxOp::Begin => {
+            if !had_autocommit {
+                return Err(LimboError::TransactionAlreadyActive.into());
+            }
+            turso_assert!(
+                !conn.tx_is_poisoned(),
+                "rollback-only marker leaked outside an explicit transaction"
+            );
+            if *concurrent && mv_store.is_none() {
+                return Err(LimboError::TxError(
+                    "Concurrent transaction mode is only supported when MVCC is enabled"
+                        .to_string(),
+                )
+                .into());
+            }
+            // BEGIN IMMEDIATE/EXCLUSIVE: Insn::Transaction runs before us and
+            // already advanced the state to Write; leave it alone. For BEGIN
+            // DEFERRED and BEGIN CONCURRENT no Transaction instruction precedes
+            // AutoCommit, so state is None here unless a SELECT is still active
+            // (state = Read) from a prior autocommit query on the same connection.
+            //
+            // Only move to Pending in MVCC mode. In WAL-only mode a deferred
+            // BEGIN has no snapshot to defer; keeping the state at None
+            // preserves the pre-existing behavior and lets schema-reload
+            // checks that gate on None continue to work.
+            if conn.get_tx_state() == TransactionState::None && mv_store.is_some() {
+                conn.set_tx_state(TransactionState::Pending {
+                    concurrent: *concurrent,
+                });
+            }
+            // Write: set by Transaction opcode for BEGIN IMMEDIATE/EXCLUSIVE; leave as-is.
+            // Read: a SELECT in autocommit mode is still open; leave as-is — the
+            //       next write inside the explicit transaction will upgrade to Write.
+            conn.start_explicit_transaction(pager.io.current_time_wall_clock());
+            conn.set_tx_read_only(*read_only);
+            return Ok(InsnFunctionStepResult::Done);
+        }
     }
 
     turso_debug_assert!(
