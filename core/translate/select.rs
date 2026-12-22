@@ -1176,6 +1176,18 @@ pub(super) struct BoundSelectClauses {
 }
 
 impl BoundSelectClauses {
+    /// The expressions of DISTINCT ON and of the windows.
+    pub(super) fn distinct_on_and_window_exprs(&self) -> impl Iterator<Item = &ast::Expr> {
+        let distinct_on = match &self.distinctness {
+            Some(ast::SelectDistinctness::DistinctOn(exprs)) => exprs.as_slice(),
+            Some(ast::SelectDistinctness::Distinct | ast::SelectDistinctness::All) | None => &[],
+        };
+        distinct_on
+            .iter()
+            .map(|expr| &**expr)
+            .chain(self.windows.iter().flat_map(|window| window.exprs()))
+    }
+
     /// Whether the SELECT has DISTINCT or DISTINCT ON.
     fn is_distinct(&self) -> bool {
         matches!(

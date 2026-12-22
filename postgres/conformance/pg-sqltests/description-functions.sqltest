@@ -224,7 +224,6 @@ expect @tursopg error {
     a call of the SQL function col_description that reads a volatile argument in a subquery of its body is not supported
 }
 
-@compat-gap "function:obj_description"
 test obj-description-of-a-scalar-subquery {
     CREATE TABLE dsc_t (id int, name text);
     COMMENT ON TABLE dsc_t IS 'the table';
@@ -233,9 +232,321 @@ test obj-description-of-a-scalar-subquery {
 expect {
     the table
 }
+
+test obj-description-of-a-subquery-that-reads-each-row {
+    CREATE TABLE dsc_t (id int, name text);
+    CREATE TABLE dsc_u (id int);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    COMMENT ON TABLE dsc_u IS 'the other table';
+    SELECT c.relname, obj_description((SELECT c.oid), 'pg_class')
+    FROM pg_class c WHERE c.relname LIKE 'dsc_%' ORDER BY 1;
+}
+expect {
+    dsc_t|the table
+    dsc_u|the other table
+}
+
+test obj-description-of-a-subquery-in-the-catalog-name {
+    CREATE TABLE dsc_t (id int, name text);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    SELECT obj_description('dsc_t'::regclass, (SELECT 'pg_class'::name)),
+           col_description((SELECT 'dsc_t'::regclass), (SELECT 1)) IS NULL;
+}
+expect {
+    the table|t
+}
+
+# PostgreSQL computes an argument one time for each call. tursopg computes a
+# subquery of an argument again in the body, so it refuses one that can give
+# another value each time.
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-that-calls-nextval {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT nextval('dsc_s')::oid), 'pg_class') IS NULL;
+    SELECT currval('dsc_s');
+}
+expect {
+    t
+    1
+}
 @sqlstate 0A000
 expect @tursopg error {
-    a call of the SQL function obj_description that reads an argument with an aggregate call or a subquery in a subquery of its body is not supported
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+# tursopg reads each part of an argument's subquery for a volatile call. Each test
+# has nextval in one part of the subquery.
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-where {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT oid FROM pg_namespace WHERE nspname = 'public' AND nextval('dsc_s') > 0), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-join-on {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT n.oid FROM pg_namespace n JOIN pg_namespace m ON m.oid = n.oid AND nextval('dsc_s') > 0 WHERE n.nspname = 'public'), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-result-column {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT CASE WHEN nextval('dsc_s') > 0 THEN oid END FROM pg_namespace WHERE nspname = 'public'), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-group-by {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT max(oid) FROM pg_namespace WHERE nspname = 'public' GROUP BY nextval('dsc_s')), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-having {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT max(oid) FROM pg_namespace WHERE nspname = 'public' HAVING nextval('dsc_s') > 0), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-order-by {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT oid FROM pg_namespace WHERE nspname = 'public' ORDER BY nextval('dsc_s')), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-distinct-on {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT DISTINCT ON (nextval('dsc_s')) oid FROM pg_namespace WHERE nspname = 'public'), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-limit {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT oid FROM pg_namespace WHERE nspname = 'public' LIMIT nextval('dsc_s')), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-offset {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT oid FROM pg_namespace WHERE nspname = 'public' OFFSET nextval('dsc_s') - 1), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-values {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((VALUES (CASE WHEN nextval('dsc_s') > 0 THEN 2200::oid END)), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-aggregate-argument {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT max(CASE WHEN nextval('dsc_s') > 0 THEN oid END) FROM pg_namespace WHERE nspname = 'public'), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-aggregate-filter {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT max(oid) FILTER (WHERE nextval('dsc_s') > 0) FROM pg_namespace WHERE nspname = 'public'), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-nested-subquery {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT oid FROM pg_namespace WHERE nspname = 'public' AND (SELECT nextval('dsc_s')) > 0), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-from-subquery {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT x FROM (SELECT oid AS x, nextval('dsc_s') AS y FROM pg_namespace WHERE nspname = 'public') s), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-function-in-from {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT n.oid FROM pg_namespace n, generate_series(1, nextval('dsc_s')) g WHERE n.nspname = 'public'), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-union-all {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT oid FROM pg_namespace WHERE nspname = 'public' UNION ALL SELECT 0::oid WHERE nextval('dsc_s') < 0), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-limit-of-a-union {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT oid FROM pg_namespace WHERE nspname = 'public' UNION SELECT 0::oid WHERE false LIMIT nextval('dsc_s')), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-window-order-by {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((SELECT min(oid) OVER (ORDER BY nextval('dsc_s')) FROM pg_namespace WHERE nspname = 'public'), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-with-query {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((WITH c AS (SELECT oid AS x, nextval('dsc_s') AS y FROM pg_namespace WHERE nspname = 'public') SELECT x FROM c WHERE y > 0), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-recursive-with-query {
+    CREATE SEQUENCE dsc_s;
+    SELECT obj_description((WITH RECURSIVE c(x) AS (SELECT oid FROM pg_namespace WHERE nspname = 'public' UNION ALL SELECT x FROM c WHERE nextval('dsc_s') < 0) SELECT x FROM c), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+test obj-description-of-a-union-subquery {
+    SELECT obj_description((SELECT oid FROM pg_namespace WHERE nspname = 'public' UNION SELECT 0::oid WHERE false), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+
+test obj-description-of-a-subquery-with-a-recursive-with-query {
+    SELECT obj_description((WITH RECURSIVE c(x) AS (SELECT 2199 UNION ALL SELECT x + 1 FROM c WHERE x < 2200) SELECT max(x)::oid FROM c), 'pg_namespace');
+}
+expect {
+    standard public schema
 }
 
 test obj-description-in-group-by-and-in-the-select-list {

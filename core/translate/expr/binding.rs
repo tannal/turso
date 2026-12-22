@@ -1120,10 +1120,13 @@ fn bind_and_type(
     typing: &StatementTypingState,
 ) -> Result<()> {
     let in_function_body = !scope.inlined_functions.is_empty();
-    if matches!(expr, Expr::Typed(_)) || (in_function_body && matches!(expr, Expr::Column { .. })) {
-        // Already typed: the equality of a JOIN USING, or a call's argument that
+    if matches!(expr, Expr::Typed(_))
+        || (in_function_body && matches!(expr, Expr::Column { .. } | Expr::SubqueryResult { .. }))
+    {
+        // Already bound: the equality of a JOIN USING, or a call's argument that
         // [substitute_params_in_subqueries] copied into a subquery of a SQL function body.
         if in_function_body {
+            copy_subqueries_of_argument(binding, expr, scope, resolver)?;
             read_columns_of_argument(binding, expr, scope)?;
         }
         return Ok(());
@@ -1324,7 +1327,7 @@ fn wrap_as_inlinable_call(
     }
     for (arg, reads) in args.iter().zip(&subquery_reads) {
         if *reads > 0 {
-            check_argument_of_subquery(arg, &sql.name, resolver)?;
+            check_argument_of_subquery(arg, &sql.name, scope, resolver)?;
         }
     }
     type_parameters(&mut body, &parameters)?;
@@ -1549,24 +1552,50 @@ fn put_arguments_in_subquery(node: &mut Expr, args: &[Expr], reads: &mut [usize]
 
 /// Fails with 0A000 when a subquery of the SQL function's body reads `arg`, and computing `arg`
 /// there can give a different value. Example: `f(random())` when the body reads `$1` in a
-/// subquery.
-fn check_argument_of_subquery(arg: &Expr, name: &str, resolver: &Resolver<'_>) -> Result<()> {
+/// subquery. `scope` is the clause of the call.
+fn check_argument_of_subquery(
+    arg: &Expr,
+    name: &str,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
     // Workaround for the missing SQL function executor: the body's subquery computes the argument
-    // again for each row. That is the same value only when the argument is not volatile and has no
-    // aggregate call or subquery.
+    // again for each row, with a copy of each subquery of the argument. That is the same value
+    // only when the argument is not volatile and reads no aggregate call.
     // FIXME(pg-fmgr-sql): an SQL function executor replaces this.
-    let mut computed_by_query = false;
+    let subqueries = scope.query.map(|query| query.subqueries.borrow());
+    let mut reads_aggregate = false;
+    let mut volatile = expr_is_volatile(arg, resolver)?;
     walk_expr(arg, &mut |node: &Expr| -> Result<WalkControl> {
-        computed_by_query |= match node {
-            Expr::SubqueryResult { .. } | Expr::AggregateOfEnclosingQuery { .. } => true,
-            Expr::Typed(typed) => matches!(**typed, ast::Typed::Aggregate { .. }),
-            _ => false,
-        };
+        match node {
+            Expr::AggregateOfEnclosingQuery {
+                call: _call,
+                queries_out: _queries_out,
+            } => reads_aggregate = true,
+            Expr::Typed(typed) => {
+                reads_aggregate |= matches!(**typed, ast::Typed::Aggregate { .. });
+            }
+            Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
+                let subquery = subqueries
+                    .iter()
+                    .flat_map(|subqueries| subqueries.iter())
+                    .find(|subquery| subquery.internal_id == *subquery_id)
+                    .expect("the query of the call has the subqueries of its arguments");
+                reads_aggregate |= subquery.reads_aggregate.is_some();
+                volatile |= plan_is_volatile(bound_plan(subquery), resolver)?;
+            }
+            _ => {}
+        }
         Ok(WalkControl::Continue)
     })?;
-    let why = if computed_by_query {
-        "an argument with an aggregate call or a subquery"
-    } else if expr_is_volatile(arg, resolver)? {
+    let why = if reads_aggregate {
+        "an argument with an aggregate call"
+    } else if volatile {
         "a volatile argument"
     } else {
         return Ok(());
@@ -1574,6 +1603,174 @@ fn check_argument_of_subquery(arg: &Expr, name: &str, resolver: &Resolver<'_>) -
     Err(LimboError::NotSupported(format!(
         "a call of the SQL function {name} that reads {why} in a subquery of its body is not supported"
     )))
+}
+
+/// Whether the bound query `plan` calls a volatile function, such as `nextval`, in any clause.
+fn plan_is_volatile(plan: &crate::translate::plan::Plan, resolver: &Resolver<'_>) -> Result<bool> {
+    use crate::translate::plan::Plan;
+    let (limit, offset) = match plan {
+        Plan::Select(select) => return select_is_volatile(select, resolver),
+        // The ORDER BY of a set operation only names result columns.
+        Plan::CompoundSelect {
+            left,
+            right_most,
+            limit,
+            offset,
+            order_by: _order_by,
+        } => {
+            for arm in left.iter().map(|(arm, _)| arm).chain([&**right_most]) {
+                if select_is_volatile(arm, resolver)? {
+                    return Ok(true);
+                }
+            }
+            (limit, offset)
+        }
+        Plan::RecursiveCte(cte) => {
+            if plan_is_volatile(&cte.initial_query, resolver)?
+                || plan_is_volatile(&cte.recursive_query, resolver)?
+            {
+                return Ok(true);
+            }
+            (&cte.limit, &cte.offset)
+        }
+        Plan::Delete(_) | Plan::Update(_) => unreachable!("a subquery is a SELECT"),
+    };
+    for expr in limit.iter().chain(offset) {
+        if expr_is_volatile(expr, resolver)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// [plan_is_volatile] for one SELECT. The pattern names each field of the plan, so that a new
+/// field must be added here.
+fn select_is_volatile(
+    select: &crate::translate::plan::SelectPlan,
+    resolver: &Resolver<'_>,
+) -> Result<bool> {
+    use crate::schema::Table;
+    use crate::translate::plan::{Operation, Scan, SelectPlan};
+    let SelectPlan {
+        table_references,
+        join_order: _join_order,
+        result_columns,
+        where_clause,
+        group_by,
+        order_by,
+        aggregates,
+        limit,
+        offset,
+        contains_constant_false_condition: _contains_constant_false_condition,
+        query_destination: _query_destination,
+        distinctness: _distinctness,
+        values,
+        window,
+        non_from_clause_subqueries,
+        input_cardinality_hint: _input_cardinality_hint,
+        estimated_output_rows: _estimated_output_rows,
+        estimated_cost: _estimated_cost,
+        // The planner makes it from `aggregates`.
+        simple_aggregate: _simple_aggregate,
+        codegen_error: _codegen_error,
+        bound_clauses,
+    } = select;
+    let mut exprs: Vec<&Expr> = Vec::new();
+    exprs.extend(result_columns.iter().map(|column| &column.expr));
+    exprs.extend(where_clause.iter().map(|term| &term.expr));
+    if let Some(group_by) = group_by {
+        exprs.extend(&group_by.exprs);
+        exprs.extend(group_by.having.iter().flatten());
+    }
+    exprs.extend(order_by.iter().map(|(expr, _, _)| &**expr));
+    exprs.extend(
+        aggregates
+            .iter()
+            .flat_map(|aggregate| aggregate.input_exprs()),
+    );
+    exprs.extend(limit.iter().chain(offset).map(|expr| &**expr));
+    exprs.extend(values.iter().flatten().map(|expr| &**expr));
+    // The windows are in the bound clauses until the planner makes one plan for each of them.
+    if let Some(bound_clauses) = bound_clauses {
+        exprs.extend(bound_clauses.distinct_on_and_window_exprs());
+    }
+    exprs.extend(window.iter().flat_map(|window| window.exprs()));
+    for table in table_references.joined_tables() {
+        if let Operation::Scan(Scan::VirtualTable { constraints, .. }) = &table.op {
+            // The arguments of a function in FROM.
+            exprs.extend(constraints);
+        }
+        if let Table::FromClauseSubquery(subquery) = &table.table {
+            if plan_is_volatile(&subquery.plan, resolver)? {
+                return Ok(true);
+            }
+        }
+    }
+    for expr in exprs {
+        if expr_is_volatile(expr, resolver)? {
+            return Ok(true);
+        }
+    }
+    for subquery in non_from_clause_subqueries {
+        if plan_is_volatile(bound_plan(subquery), resolver)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The plan of a subquery that is bound and not evaluated yet.
+fn bound_plan(subquery: &NonFromClauseSubquery) -> &crate::translate::plan::Plan {
+    let crate::translate::plan::SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state
+    else {
+        unreachable!("a bound subquery has a plan");
+    };
+    plan
+}
+
+/// Gives each subquery in `argument`, a call's argument that [substitute_params_in_subqueries]
+/// copied into a subquery of the SQL function's body, a copy of its own in the query of `scope`,
+/// as for the value of an alias of an enclosing query.
+fn copy_subqueries_of_argument(
+    binding: &mut NameBinding<'_, '_, '_>,
+    argument: &mut Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let mut first = None;
+    walk_expr(argument, &mut |node: &Expr| -> Result<WalkControl> {
+        if let Expr::SubqueryResult { subquery_id, .. } = node {
+            first.get_or_insert(*subquery_id);
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    let Some(first) = first else {
+        return Ok(());
+    };
+    // The clause of the call is the nearest one whose query has the argument's subqueries.
+    let Some((depth, call_scope)) = std::iter::successors(Some(scope), |clause| clause.parent)
+        .enumerate()
+        .find(|(_, clause)| {
+            clause.query.is_some_and(|query| {
+                query
+                    .subqueries
+                    .borrow()
+                    .iter()
+                    .any(|subquery| subquery.internal_id == first)
+            })
+        })
+    else {
+        unreachable!("the query of the call has the subqueries of its arguments");
+    };
+    copy_subqueries_of_alias_value(
+        argument,
+        call_scope,
+        scope,
+        depth,
+        binding.tables.as_deref_mut(),
+        resolver,
+        &mut binding.subquery_context,
+    )
 }
 
 /// Marks the columns that an argument copied into a body subquery reads as outer reads of

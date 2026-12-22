@@ -4888,6 +4888,25 @@ impl Window {
                 },
             )
     }
+
+    /// Each expression that the query computes for this window: its calls with their arguments
+    /// and FILTER, its PARTITION BY and ORDER BY keys, and the offsets of its frame.
+    pub(super) fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        let offsets = [&self.frame.start, &self.frame.end]
+            .into_iter()
+            .filter_map(|bound| match bound {
+                FrameBound::Preceding(offset) | FrameBound::Following(offset) => Some(&**offset),
+                FrameBound::CurrentRow
+                | FrameBound::UnboundedFollowing
+                | FrameBound::UnboundedPreceding => None,
+            });
+        self.functions
+            .iter()
+            .map(|function| &function.original_expr)
+            .chain(&self.partition_by)
+            .chain(self.order_by.iter().map(|(expr, _, _)| expr))
+            .chain(offsets)
+    }
 }
 
 /// Convert a parsed `FRAME` clause into the planner's `Frame`.
