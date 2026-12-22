@@ -61,3 +61,109 @@ expect {
     CREATE VIEW w AS SELECT a FROM v
     2
 }
+
+# An ORDER BY term that names an alias of the result sorts by that alias. So
+# the rename keeps it, also when the alias has the name of the renamed
+# column.
+test rename-column-keeps-order-by-term-that-names-an-alias {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (2, 10), (1, 20);
+    CREATE VIEW v AS SELECT b AS a FROM t ORDER BY a;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name = 'v';
+    SELECT * FROM v;
+}
+expect {
+    CREATE VIEW v AS SELECT b AS a FROM t ORDER BY a
+    10
+    20
+}
+
+# SQLite skips parentheses and COLLATE around an ORDER BY term, so these
+# terms name the alias too, in a view and in a trigger. The trigger also has
+# a compound SELECT, as the tests that follow it.
+test rename-column-keeps-order-by-term-in-parentheses-or-with-collate-that-names-an-alias {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (2, 10), (1, 20);
+    CREATE VIEW v AS SELECT b AS a FROM t ORDER BY (a);
+    CREATE VIEW w AS SELECT b AS a FROM t ORDER BY a COLLATE nocase;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v;
+    SELECT * FROM w;
+}
+expect {
+    10
+    20
+    10
+    20
+}
+
+test rename-column-keeps-order-by-term-of-a-trigger-that-names-an-alias {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (2, 10), (1, 20);
+    CREATE TABLE log(x, y);
+    CREATE TABLE go(g);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT b AS a, 0 FROM t ORDER BY (a);
+        INSERT INTO log SELECT b AS a, 1 FROM t ORDER BY a COLLATE nocase;
+        INSERT INTO log SELECT a, b FROM t UNION ALL SELECT a, b AS a FROM t ORDER BY a;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT x, y FROM log ORDER BY rowid;
+}
+expect {
+    10|0
+    20|0
+    10|1
+    20|1
+    1|20
+    1|20
+    2|10
+    2|10
+}
+
+# In a compound SELECT, SQLite tries the SELECTs from left to right. The
+# first SELECT with an alias of the name, or with a result column of the
+# name, decides. So the rename changes a term that a column of the first
+# SELECT names, also when a later SELECT has an alias of that name. A result
+# column `*` does not decide, so the alias of the second SELECT does.
+test rename-column-changes-order-by-term-of-a-compound-that-a-column-names-first {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE VIEW v AS SELECT a, b FROM t UNION ALL SELECT a, b AS a FROM t ORDER BY a;
+    CREATE VIEW w AS SELECT a AS x, b FROM t UNION ALL SELECT a, b AS a FROM t ORDER BY a;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v;
+    SELECT * FROM w;
+}
+expect {
+    1|20
+    1|20
+    2|10
+    2|10
+    1|20
+    1|20
+    2|10
+    2|10
+}
+
+test rename-column-keeps-order-by-term-of-a-compound-that-an-alias-names-first {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE VIEW v AS SELECT * FROM t UNION ALL SELECT a, b AS a FROM t ORDER BY a;
+    CREATE VIEW w AS SELECT a + 0, b FROM t UNION ALL SELECT a, b AS a FROM t ORDER BY a;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v;
+    SELECT * FROM w;
+}
+expect {
+    2|10
+    2|10
+    1|20
+    1|20
+    2|10
+    2|10
+    1|20
+    1|20
+}

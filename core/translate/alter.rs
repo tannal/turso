@@ -3847,6 +3847,25 @@ impl TriggerColumnRename<'_> {
             })?,
             ..outer_target_qualifiers.clone()
         };
+        // Per SQLite's ORDER BY resolution rules, a bare identifier that matches
+        // an output column alias refers to that alias, not to a column in the
+        // FROM clause. Such a reference must not be rewritten — its identity is
+        // the alias label, which is independent of the renamed table column.
+        // The check reads the result columns before the rename below changes
+        // them.
+        let order_by_alias_refs: Vec<bool> = select
+            .order_by
+            .iter()
+            .map(|sorted_col| {
+                crate::schema::alter_table::is_order_by_alias_ref(
+                    self.trigger_table.name.rules(),
+                    &select.body,
+                    &sorted_col.expr,
+                    self.old_col_norm,
+                )
+            })
+            .collect();
+
         if let Some(ref mut with_clause) = select.with {
             for cte in &mut with_clause.ctes {
                 self.select(&mut cte.select, outer_target_qualifiers)?;
@@ -3866,18 +3885,8 @@ impl TriggerColumnRename<'_> {
             ast::OneSelect::Values(_) => outer_target_qualifiers.clone(),
         };
 
-        // Per SQLite's ORDER BY resolution rules, a bare identifier that matches
-        // an output column alias refers to that alias, not to a column in the
-        // FROM clause. Such a reference must not be rewritten — its identity is
-        // the alias label, which is independent of the renamed table column.
-        let body = &select.body;
-        for sorted_col in &mut select.order_by {
-            if crate::schema::alter_table::is_order_by_alias_ref(
-                self.trigger_table.name.rules(),
-                body,
-                &sorted_col.expr,
-                self.old_col_norm,
-            ) {
+        for (sorted_col, is_alias_ref) in select.order_by.iter_mut().zip(order_by_alias_refs) {
+            if is_alias_ref {
                 continue;
             }
             self.expr(

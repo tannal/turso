@@ -3,7 +3,7 @@ use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::schema::ident::{same, IdentRules};
 use crate::schema::view::{extract_view_columns, ViewColumnSchema};
-use crate::translate::expr::{walk_expr_mut, WalkControl};
+use crate::translate::expr::{skip_parens_and_collate, walk_expr_mut, WalkControl};
 use crate::util::normalize_ident;
 use crate::{
     schema::{Column, Schema},
@@ -231,6 +231,23 @@ mod rename_column_view {
         ) -> Result<bool> {
             let mut changed = false;
 
+            // As in SQLite, an ORDER BY term that names an alias of the
+            // result sorts by that alias, also when the alias has the name
+            // of the renamed column. The check reads the result columns
+            // before the rename below changes them.
+            let order_by_alias_refs: Vec<bool> = select
+                .order_by
+                .iter()
+                .map(|sorted_col| {
+                    is_order_by_alias_ref(
+                        self.schema.ident_rules(),
+                        &select.body,
+                        &sorted_col.expr,
+                        self.old_column,
+                    )
+                })
+                .collect();
+
             let mut ctes: HashMap<String, ViewSourceInfo> = HashMap::default();
             if let Some(ref mut with_clause) = select.with {
                 for cte in &mut with_clause.ctes {
@@ -264,7 +281,12 @@ mod rename_column_view {
             }
 
             if let Some(ref sources) = scope_sources {
-                for sorted_col in &mut select.order_by {
+                for (sorted_col, is_alias_ref) in
+                    select.order_by.iter_mut().zip(order_by_alias_refs)
+                {
+                    if is_alias_ref {
+                        continue;
+                    }
                     self.rewrite_expr(&mut sorted_col.expr, sources, outer_scopes, &mut changed)?;
                 }
                 if let Some(ref mut limit) = select.limit {
@@ -1079,11 +1101,15 @@ pub(crate) fn output_column_aliases(
         .collect()
 }
 
-/// Returns true when `expr` is a bare identifier that names the renamed column
-/// and resolves to one of the SELECT's output column aliases (in the body or
-/// any compound arm). Per SQLite's ORDER BY resolution rules, such a reference
-/// is to the alias label, not to a FROM-clause column, so a column rename
-/// must leave it alone.
+/// Returns true when the ORDER BY term `expr` of a SELECT with `body` names
+/// the renamed column `old_col` and resolves to an output column alias. Per
+/// SQLite's ORDER BY resolution rules, such a reference is to the alias
+/// label, not to a FROM-clause column, so a column rename must leave it alone.
+///
+/// As SQLite does, the check skips parentheses and COLLATE around the term.
+/// For a compound SELECT, SQLite tries the SELECTs from left to right
+/// (resolveCompoundOrderBy in resolve.c), and the first SELECT that resolves
+/// the term decides.
 ///
 /// Cheap in the common case: short-circuits before scanning aliases when the
 /// expr is not a bare identifier or does not match `old_col`.
@@ -1093,39 +1119,59 @@ pub(crate) fn is_order_by_alias_ref(
     expr: &ast::Expr,
     old_col: &str,
 ) -> bool {
-    let name = match expr {
+    let name = match skip_parens_and_collate(expr) {
         ast::Expr::Id(n) | ast::Expr::Name(n) => n.as_str(),
         _ => return false,
     };
     if !same(rules, name, old_col) {
         return false;
     }
-    one_select_has_explicit_alias(rules, &body.select, name)
-        || body
-            .compounds
-            .iter()
-            .any(|c| one_select_has_explicit_alias(rules, &c.select, name))
+    std::iter::once(&body.select)
+        .chain(body.compounds.iter().map(|compound| &compound.select))
+        .find_map(|one_select| resolve_order_by_name(rules, one_select, name))
+        .unwrap_or(false)
 }
 
-// Only user-provided aliases (`AS x` or elided form) block ORDER BY rewriting.
-// `As::ImplicitColumnName` is synthesized by the parser from the original
-// expression text to label unaliased columns and is decoupled from the
-// underlying expression — it must not be treated as an alias for rename
-// purposes, since SQLite rewrites such ORDER BY refs along with the column.
-fn one_select_has_explicit_alias(
+/// How `one_select` resolves an ORDER BY term that is the bare name `name`:
+/// `Some(true)` when an output column alias has the name, `Some(false)` when
+/// a result expression is a column of the name, and `None` when neither is
+/// true. SQLite looks for an alias first. A `*` result column is not such an
+/// expression: SQLite does not change a term that a `*` resolves when it
+/// renames a column.
+///
+/// Only user-provided aliases (`AS x` or elided form) are aliases here.
+/// `As::ImplicitColumnName` is synthesized by the parser from the original
+/// expression text to label unaliased columns and is decoupled from the
+/// underlying expression. SQLite rewrites ORDER BY refs to such a column along
+/// with the column.
+fn resolve_order_by_name(
     rules: &dyn IdentRules,
     one_select: &ast::OneSelect,
     name: &str,
-) -> bool {
+) -> Option<bool> {
     let ast::OneSelect::Select { columns, .. } = one_select else {
-        return false;
+        return None;
     };
-    columns.iter().any(|col| match col {
+    let has_alias = columns.iter().any(|col| match col {
         ast::ResultColumn::Expr(_, Some(alias)) if alias.is_explicit() => {
             same(rules, alias.name().as_str(), name)
         }
         _ => false,
-    })
+    });
+    if has_alias {
+        return Some(true);
+    }
+    let has_column = columns.iter().any(|col| match col {
+        ast::ResultColumn::Expr(expr, _) => match skip_parens_and_collate(expr) {
+            ast::Expr::Id(n)
+            | ast::Expr::Name(n)
+            | ast::Expr::Qualified(_, n)
+            | ast::Expr::DoublyQualified(_, _, n) => same(rules, n.as_str(), name),
+            _ => false,
+        },
+        _ => false,
+    });
+    has_column.then_some(false)
 }
 
 pub fn rewrite_select_table_refs(
