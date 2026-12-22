@@ -7,12 +7,12 @@ use crate::schema::{
 };
 use crate::translate::bind::BindContext;
 use crate::translate::catalog::CatalogContext;
-use crate::translate::expand::{append_table_star, expand_star, CteScope};
+use crate::translate::expand::{expand_star, CteScope};
 use crate::translate::expr::walk::for_each_child_mut;
 use crate::translate::plan::{
-    alias_or_stored_name, is_schema_table, merge_columns, resolve_unqualified_column_except,
-    unqualified_column_sources, ColumnLookup, ColumnUsedMask, JoinInfo, JoinType,
-    NonFromClauseSubquery, OuterQueryReference, ResolvedColumn, SubqueryOrigin,
+    is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
+    ColumnLookup, ColumnUsedMask, JoinInfo, JoinType, NonFromClauseSubquery, OuterQueryReference,
+    ResolvedColumn, SubqueryOrigin,
 };
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
@@ -2773,7 +2773,7 @@ fn bind_id(
         let dialect = &resolver.catalog.dialect;
         if names_a_table(referenced_tables, &normalized_id, excluded) {
             dialect.checks().check_whole_row_reference(missing_column)?;
-            if let Some(row) = whole_row(&normalized_id, referenced_tables, excluded, resolver)? {
+            if let Some(row) = whole_row(&normalized_id, referenced_tables, excluded)? {
                 *expr = row;
                 return Ok(WalkControl::SkipChildren);
             }
@@ -2784,14 +2784,8 @@ fn bind_id(
 
 /// Whether `name` names a table of the query or of an enclosing query, except `excluded`.
 fn names_a_table(tables: &TableReferences, name: &str, excluded: &[TableInternalId]) -> bool {
-    tables
-        .joined_tables()
-        .iter()
-        .any(|table| table.identifier == name && !excluded.contains(&table.internal_id))
-        || tables
-            .outer_query_refs()
-            .iter()
-            .any(|table| table.identifier == name)
+    joined_tables_named(tables, name, excluded).next().is_some()
+        || outer_tables_named(tables, name).next().is_some()
 }
 
 /// Binds a name qualified by a table for [bind_node].
@@ -2869,7 +2863,6 @@ fn bind_qualified(
                 &normalized_table_name,
                 referenced_tables,
                 scope.hidden_tables,
-                resolver,
             )?;
             let Some(row) = row else {
                 return Err(dialect.refusal_error(missing_column));
@@ -2883,89 +2876,111 @@ fn bind_qualified(
 }
 
 /// The row of the table `name` of the query as one value ([ast::Unresolved::WholeRow]). The
-/// table is found as `SELECT name.*` finds it, so a name that two tables have is ambiguous. The
-/// tables of the enclosing queries come after. None when no table has the name.
+/// tables of the enclosing queries come after those of the query. None when no table has the
+/// name.
 fn whole_row(
     name: &str,
     tables: &mut TableReferences,
     excluded: &[TableInternalId],
-    resolver: &Resolver<'_>,
 ) -> Result<Option<Expr>> {
-    let excluded_has_name = tables
-        .joined_tables()
-        .iter()
-        .any(|table| excluded.contains(&table.internal_id) && table.identifier == name);
-    let mut columns = Vec::new();
-    let (table, stored) = if !excluded_has_name
-        && append_table_star(tables.ident_rules(), tables, &mut columns, name, false)?
-    {
-        let Some(table) = tables
-            .joined_tables()
-            .iter()
-            .find(|table| alias_or_stored_name(table) == name)
-        else {
-            return Err(LimboError::NotSupported(
-                "the row of a table inside a parenthesized join is not supported".to_string(),
-            ));
-        };
-        (
-            table.internal_id,
-            stored_table(&table.table, table.namespace),
-        )
-    } else {
-        let Some(outer) = tables
-            .outer_query_refs()
-            .iter()
-            .find(|table| table.identifier == name)
-        else {
-            return Ok(None);
-        };
-        let (internal_id, table) = (outer.internal_id, outer.table.clone());
-        let stored = stored_table(&table, outer.namespace);
-        for (index, column) in table.columns().iter().enumerate() {
-            if column.hidden() {
-                continue;
-            }
-            let field = Expr::Column {
-                database: None,
-                table: internal_id,
-                column: index,
-                is_rowid_alias: column.is_rowid_alias(),
-            };
-            columns.push(ast::ResultColumn::Expr(Box::new(field), None));
-            tables.mark_column_used(internal_id, index);
-        }
-        (internal_id, stored)
+    if joined_tables_named(tables, name, excluded).nth(1).is_some() {
+        crate::bail_error!(AmbiguousColumn, "table reference \"{name}\" is ambiguous");
+    }
+    let Some((table_id, table, namespace)) = joined_tables_named(tables, name, excluded)
+        .next()
+        .or_else(|| outer_tables_named(tables, name).next())
+    else {
+        return Ok(None);
     };
-    resolver
-        .typing
-        .check_star_columns_have_types(&columns, tables)?;
-    let fields = columns.into_iter().map(|column| {
-        let ast::ResultColumn::Expr(field, _) = column else {
-            unreachable!("a column of a qualified star is an expression");
-        };
-        *field
-    });
+    if table.parenthesized_join_columns().is_some() {
+        // FIXME(pg-composite): the engine reads a join in parentheses as one subquery, which has
+        // no row of `u` in `SELECT u FROM t LEFT JOIN (u JOIN v ON ..) ON ..`. PostgreSQL
+        // returns the row. The row of a subquery, and one row for each table of the join,
+        // replace this refusal.
+        return Err(LimboError::NotSupported(
+            "the row of a join in parentheses, or of a table in it, is not supported".to_string(),
+        ));
+    }
+    // Each field is the column of this table, also when JOIN USING merges the column with one of
+    // another table. Example: `t` of `t FULL JOIN u USING (a)` has `t.a`, not `a`.
+    let mut fields = Vec::new();
+    let mut read_columns = Vec::new();
+    for (index, column) in table.columns().iter().enumerate() {
+        if column.hidden() {
+            continue;
+        }
+        check_column_has_type(table_id, index, Some(tables))?;
+        fields.push(Expr::Column {
+            database: None,
+            table: table_id,
+            column: index,
+            is_rowid_alias: column.is_rowid_alias(),
+        });
+        read_columns.push(index);
+    }
+    let stored = stored_table(table, namespace);
+    let has_rowid = table.btree().is_some_and(|table| table.has_rowid);
+    for index in read_columns {
+        tables.mark_column_used(table_id, index);
+    }
     // The code of the row reads the row id to see a row that an outer join left out. The read
     // is a child of the node, so that each walk of the expression sees it.
-    let has_rowid = tables
-        .find_table_by_internal_id(table)
-        .is_some_and(|(_, table)| table.btree().is_some_and(|table| table.has_rowid));
     let row_id = has_rowid.then(|| {
-        tables.mark_rowid_referenced(table);
+        tables.mark_rowid_referenced(table_id);
         Expr::RowId {
             database: None,
-            table,
+            table: table_id,
         }
     });
     Ok(Some(Expr::Unresolved(Box::new(
         ast::Unresolved::WholeRow {
-            table,
+            table: table_id,
             stored,
             row_id,
-            fields: fields.collect(),
+            fields,
         },
     ))))
+}
+
+/// The FROM items of the query, except `excluded`, that `name` names. A join in parentheses is
+/// one item, which the name of each of its tables names too.
+fn joined_tables_named<'t>(
+    tables: &'t TableReferences,
+    name: &'t str,
+    excluded: &'t [TableInternalId],
+) -> impl Iterator<Item = (TableInternalId, &'t Table, NamespaceRef)> {
+    tables
+        .joined_tables()
+        .iter()
+        .filter(move |table| {
+            !excluded.contains(&table.internal_id)
+                && has_name_in_query(&table.identifier, &table.table, name)
+        })
+        .map(|table| (table.internal_id, &table.table, table.namespace))
+}
+
+/// The FROM items of the enclosing queries that `name` names, as [joined_tables_named] finds
+/// those of the query.
+fn outer_tables_named<'t>(
+    tables: &'t TableReferences,
+    name: &'t str,
+) -> impl Iterator<Item = (TableInternalId, &'t Table, NamespaceRef)> {
+    tables
+        .outer_query_refs()
+        .iter()
+        .filter(move |table| has_name_in_query(&table.identifier, &table.table, name))
+        .map(|table| (table.internal_id, &table.table, table.namespace))
+}
+
+/// Whether `name` names the FROM item `table` with the name `identifier`, or a table of a join
+/// in parentheses.
+fn has_name_in_query(identifier: &str, table: &Table, name: &str) -> bool {
+    identifier == name
+        || table.parenthesized_join_columns().is_some_and(|columns| {
+            columns
+                .iter()
+                .any(|column| column.source.matches_table(table.ident_rules(), None, name))
+        })
 }
 
 /// `table` of `namespace` as a table that a database stores, or None.

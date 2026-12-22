@@ -127,6 +127,32 @@ expect {
     |{"a":4,"d":null}|t
 }
 
+# JOIN USING makes one column a of t.a and u.a. The row of each table keeps
+# its own column a.
+@setup t_and_u
+test row-of-each-table-of-a-join-using {
+    SELECT t, row_to_json(u), u IS NULL FROM t FULL JOIN u USING (a) ORDER BY t.a, u.a, u.d;
+    SELECT t::text, u.* IS NULL FROM t RIGHT JOIN u USING (a) ORDER BY u.a, u.d;
+    SELECT count(t), count(u) FROM t NATURAL FULL JOIN u;
+    SELECT (SELECT t::text), (SELECT u::text) FROM t FULL JOIN u USING (a) ORDER BY t.a, u.a, u.d;
+}
+expect {
+    (1,x,1.5)|{"a":1,"d":false}|f
+    (1,x,1.5)|{"a":1,"d":true}|f
+    (2,,)||t
+    (3,"a ""q"" b",0)||t
+    |{"a":4,"d":null}|f
+    (1,x,1.5)|f
+    (1,x,1.5)|f
+    |f
+    4|3
+    (1,x,1.5)|(1,f)
+    (1,x,1.5)|(1,t)
+    (2,,)|
+    (3,"a ""q"" b",0)|
+    |(4,)
+}
+
 @setup t_and_u
 test row-of-a-table-in-a-condition {
     SELECT t.a FROM t LEFT JOIN u ON u.a = t.a WHERE u IS NULL ORDER BY 1;
@@ -427,6 +453,30 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
     a reference to the row of a FROM item that is not a table of a user is not supported
+}
+
+@setup t_and_u
+@compat-gap "syntax:whole-row"
+test row-of-a-table-in-a-join-in-parentheses {
+    SELECT u FROM t LEFT JOIN (u JOIN t AS t2 ON u.a = t2.a) ON t.a = u.a WHERE t.a = 1 ORDER BY u.d;
+}
+expect {
+    (1,f)
+    (1,t)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the row of a join in parentheses, or of a table in it, is not supported
+}
+
+@setup t_and_u
+test row-of-a-name-that-two-tables-have {
+    CREATE SCHEMA whole_row_other;
+    CREATE TABLE whole_row_other.t (a int);
+    SELECT t FROM t, whole_row_other.t;
+}
+expect error {
+    table reference "t" is ambiguous
 }
 
 @compat-gap "syntax:whole-row"
