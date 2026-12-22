@@ -2512,6 +2512,20 @@ fn add_view_table(
     table_name: &ast::Name,
     maybe_alias: Option<&As>,
 ) -> Result<()> {
+    // As in SQLite, a view whose column list has another number of columns
+    // than its body cannot be read, as after a table that the body reads
+    // gets more or fewer columns.
+    if !view.explicit_columns.is_empty() {
+        let body_columns = view_plan.select_result_columns().len();
+        if view.explicit_columns.len() != body_columns {
+            crate::bail_parse_error!(
+                "expected {} columns for '{}' but got {}",
+                view.explicit_columns.len(),
+                view.name,
+                body_columns
+            );
+        }
+    }
     let has_alias = maybe_alias.is_some();
     let view_alias = maybe_alias
         .map(|a| normalize_ident(resolver.schema().ident_rules(), a.name().as_str()))
