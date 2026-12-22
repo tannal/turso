@@ -1,0 +1,329 @@
+# The name of a subquery, a CTE, VALUES or a function in FROM, where no
+# column has the name, is the row of that item: one value, as PostgreSQL
+# makes it in makeWholeRowVar. The row of a query has the type `record`,
+# whose columns are those of the query. The row of a function that returns
+# no row type is the value of the function. The row of a stored table is in
+# whole-row.sqltest.
+
+@database :memory:
+
+setup t {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c numeric(5,2));
+    INSERT INTO t VALUES (1, 'x', 1.5), (2, NULL, NULL);
+}
+
+test row-of-a-subquery-as-json {
+    SELECT row_to_json(s), to_json(s), to_jsonb(s), to_json(s.*) FROM (SELECT 1 AS a, 'x' AS b) s;
+}
+expect {
+    {"a":1,"b":"x"}|{"a":1,"b":"x"}|{"a": 1, "b": "x"}|{"a":1,"b":"x"}
+}
+
+test row-of-a-cte-as-json {
+    WITH c AS (SELECT 1 AS a) SELECT row_to_json(c) FROM c;
+    WITH c AS MATERIALIZED (SELECT 1 AS a) SELECT row_to_json(c), to_json(d) FROM c, c AS d;
+    WITH c(n, m) AS (SELECT 1, 2) SELECT row_to_json(c) FROM c;
+}
+expect {
+    {"a":1}
+    {"a":1}|{"a":1}
+    {"n":1,"m":2}
+}
+
+test row-of-values-as-json {
+    SELECT to_json(v) FROM (VALUES (1, 'a'), (2, NULL)) v;
+    SELECT to_json(v) FROM (VALUES (1, 'a')) v(n, m);
+}
+expect {
+    {"column1":1,"column2":"a"}
+    {"column1":2,"column2":null}
+    {"n":1,"m":"a"}
+}
+
+test row-of-a-recursive-cte-outside-and-inside-of-it {
+    WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3)
+    SELECT row_to_json(r) FROM r;
+    WITH RECURSIVE r AS (SELECT 1 AS n, NULL::json AS j UNION ALL SELECT n + 1, row_to_json(r) FROM r WHERE n < 3)
+    SELECT * FROM r;
+}
+expect {
+    {"n":1}
+    {"n":2}
+    {"n":3}
+    1|
+    2|{"n":1,"j":null}
+    3|{"n":2,"j":{"n":1,"j":null}}
+}
+
+@setup t
+test row-of-a-subquery-that-reads-a-table {
+    SELECT row_to_json(s) FROM (SELECT a, b, c FROM t) s ORDER BY s.a;
+    SELECT to_json(s) FROM (SELECT * FROM t WHERE a = 1 UNION ALL SELECT 7, 'y', 2) s ORDER BY s.a;
+    SELECT to_json(s) FROM (SELECT b, count(*), max(a) AS m FROM t GROUP BY b) s ORDER BY s.m;
+}
+expect {
+    {"a":1,"b":"x","c":1.50}
+    {"a":2,"b":null,"c":null}
+    {"a":1,"b":"x","c":1.50}
+    {"a":7,"b":"y","c":2}
+    {"b":"x","count":1,"m":1}
+    {"b":null,"count":1,"m":2}
+}
+
+test columns-of-one-name-and-without-a-name {
+    SELECT row_to_json(q), q::text FROM (SELECT 1 AS a, 'x' AS a, 2 AS b) q;
+    SELECT row_to_json(q) FROM (SELECT 1, 'x', 2 > 1) q;
+}
+expect {
+    {"a":1,"a":"x","b":2}|(1,x,2)
+    {"?column?":1,"?column?":"x","?column?":true}
+}
+
+test row-of-a-subquery-as-text {
+    SELECT s, s::text, length(s::text), concat(s, '!') FROM (SELECT 1 AS a, 'b "c"' AS b, NULL::int AS d, 2.50 AS e) s;
+}
+expect {
+    (1,"b ""c""",,2.50)|(1,"b ""c""",,2.50)|19|(1,"b ""c""",,2.50)!
+}
+
+test type-of-the-row-of-a-subquery-is-record {
+    SELECT pg_typeof(s)::text, pg_typeof(ARRAY[s])::text FROM (SELECT 1 AS a) s;
+}
+expect {
+    record|record[]
+}
+
+test row-of-a-subquery-is-null-when-each-field-is-null {
+    SELECT s IS NULL, s IS NOT NULL, s.* IS NULL FROM (VALUES (1, NULL::int), (NULL, NULL), (1, 2)) s;
+}
+expect {
+    f|f|f
+    t|f|t
+    f|t|f
+}
+
+@setup t
+test row-of-a-subquery-as-the-argument-of-an-aggregate {
+    SELECT count(s), count(*) FROM (SELECT NULL::int AS a) s;
+    SELECT jsonb_agg(s ORDER BY s.a), array_agg(s ORDER BY s.a) FROM (SELECT a, b FROM t) s;
+    SELECT s.b, count(s), jsonb_agg(s) FROM (SELECT a, b FROM t) s GROUP BY s.b ORDER BY s.b;
+}
+expect {
+    1|1
+    [{"a": 1, "b": "x"}, {"a": 2, "b": null}]|{"(1,x)","(2,)"}
+    x|1|[{"a": 1, "b": "x"}]
+    |1|[{"a": 2, "b": null}]
+}
+
+test row-in-a-row {
+    SELECT row_to_json(o), o FROM (SELECT s, 3 AS z FROM (SELECT 1 AS a) s) o;
+    SELECT (SELECT row_to_json(s)) FROM (SELECT 1 AS a, 'x' AS a) s;
+}
+expect {
+    {"s":{"a":1},"z":3}|("(1)",3)
+    {"a":1,"a":"x"}
+}
+
+# Each row keeps its own columns, also next to rows with other columns.
+test rows-with-other-columns-in-one-statement {
+    SELECT to_json(s), to_json(u), to_json(v), to_json(w)
+    FROM (SELECT 1 AS a) s, (SELECT 1 AS b) u, (SELECT 'x' AS a) v, (SELECT 2 AS a) w;
+    SELECT to_json(CASE WHEN n = 1 THEN s ELSE u END) FROM (SELECT 1 AS a) s, (SELECT 1 AS b) u, generate_series(1, 2) n;
+}
+expect {
+    {"a":1}|{"b":1}|{"a":"x"}|{"a":2}
+    {"a":1}
+    {"b":1}
+}
+
+test row-of-a-function-that-returns-one-value-is-the-value {
+    SELECT to_json(g), g, pg_typeof(g)::text, to_json(g.*) FROM generate_series(1, 2) g(n);
+    SELECT to_jsonb(f), f IS NULL FROM lower('ABC') f(x);
+}
+expect {
+    1|1|integer|1
+    2|2|integer|2
+    "abc"|f
+}
+
+test row-of-a-function-that-returns-one-value-is-not-a-record {
+    SELECT row_to_json(g) FROM generate_series(1, 2) g(n);
+}
+@sqlstate 42883
+expect error {
+    function row_to_json\(integer\) does not exist
+}
+
+test row-of-a-function-with-several-columns {
+    SELECT to_json(g) FROM generate_series(1, 2) WITH ORDINALITY g(n, o);
+    SELECT to_json(e), e FROM json_each('{"a":1}') e;
+    SELECT to_json(e) FROM json_each('{"a":1}') e(k, v);
+}
+expect {
+    {"n":1,"o":1}
+    {"n":2,"o":2}
+    {"key":"a","value":1}|(a,1)
+    {"k":"a","v":1}
+}
+
+@setup t
+test row-of-a-function-that-an-outer-join-left-out-is-null {
+    SELECT t.a, to_json(e), e IS NULL
+    FROM t LEFT JOIN LATERAL json_each(CASE WHEN t.a = 1 THEN '{"k":null}'::json ELSE '{}' END) e ON true
+    ORDER BY t.a;
+    SELECT count(e), count(*) FROM t LEFT JOIN LATERAL json_each(CASE WHEN t.a = 1 THEN '{"k":null}'::json ELSE '{}' END) e ON true;
+    SELECT t.a, to_json(g) FROM t LEFT JOIN generate_series(1, 1) g(n) ON g.n = t.a ORDER BY t.a;
+}
+expect {
+    1|{"key":"k","value":null}|f
+    2||t
+    1|2
+    1|1
+    2|
+}
+
+# The subquery is on the side of the join that keeps each row.
+@setup t
+test row-of-the-subquery-that-an-outer-join-keeps {
+    SELECT row_to_json(s), row_to_json(t) FROM (VALUES (1), (9)) s(n) LEFT JOIN t ON t.a = s.n ORDER BY s.n;
+}
+expect {
+    {"n":1}|{"a":1,"b":"x","c":1.50}
+    {"n":9}|
+}
+
+@setup t
+@compat-gap "syntax:whole-row"
+test row-of-a-subquery-that-an-outer-join-left-out-is-null {
+    SELECT t.a, row_to_json(s) FROM t LEFT JOIN (SELECT 1 AS n) s ON s.n = t.a ORDER BY t.a;
+}
+expect {
+    1|{"n":1}
+    2|
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the row of a subquery that an outer join can leave out is not supported
+}
+
+@setup t
+test row-of-a-subquery-in-a-prepared-statement-that-runs-again {
+    PREPARE p (int) AS SELECT row_to_json(s), s FROM (SELECT a, b FROM t WHERE a = $1) s;
+    EXECUTE p (1);
+    SELECT to_json(s) FROM (SELECT 1 AS other) s;
+    EXECUTE p (2);
+    CREATE TABLE x (n int);
+    EXECUTE p (1);
+}
+expect {
+    {"a":1,"b":"x"}|(1,x)
+    {"other":1}
+    {"a":2,"b":null}|(2,)
+    {"a":1,"b":"x"}|(1,x)
+}
+
+@setup t
+test row-of-a-subquery-in-insert-and-update {
+    CREATE TABLE x (j json, s text);
+    INSERT INTO x SELECT row_to_json(s), s::text FROM (SELECT a, b FROM t WHERE a = 1) s;
+    SELECT * FROM x;
+    UPDATE t SET b = row_to_json(s)::text FROM (SELECT 1 AS n) s WHERE t.a = s.n RETURNING t.b;
+}
+expect {
+    {"a":1,"b":"x"}|(1,x)
+    {"n":1}
+}
+
+# A record is never stored: only the session knows its columns.
+test column-of-create-table-as-cannot-be-a-record {
+    CREATE TABLE x AS SELECT s AS r FROM (SELECT 1 AS a) s;
+}
+@sqlstate 42P16
+expect error {
+    column "r" has pseudo-type record
+}
+
+test column-of-create-table-as-cannot-be-an-array-of-records {
+    CREATE TABLE x AS SELECT ARRAY[s] AS r FROM (SELECT 1 AS a) s;
+}
+@sqlstate 42P16
+expect error {
+    column "r" has pseudo-type record\[\]
+}
+
+test column-of-a-table-cannot-be-a-record {
+    CREATE TABLE x (r record);
+}
+@sqlstate 42P16
+expect error {
+    column "r" has pseudo-type record
+}
+
+@setup t
+test record-is-not-inserted-in-a-column-of-another-type {
+    INSERT INTO t (a) SELECT s FROM (SELECT 1 AS a) s;
+}
+@sqlstate 42804
+expect error {
+    column "a" is of type integer but expression is of type record
+}
+
+test record-in-a-text-column-is-its-text {
+    CREATE TABLE x (r text);
+    INSERT INTO x SELECT s FROM (SELECT 1 AS a, 'b' AS b) s;
+    SELECT r FROM x;
+}
+expect {
+    (1,b)
+}
+
+test name-of-a-column-and-of-a-subquery-is-the-column {
+    SELECT to_json(s), pg_typeof(s)::text FROM (SELECT 1 AS s) s;
+}
+expect {
+    1|integer
+}
+
+@compat-gap "operator:row-compare"
+test rows-of-a-subquery-are-equal {
+    SELECT s = s FROM (SELECT 1 AS a) s;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function record_eq\(record, record\) is not supported
+}
+
+@compat-gap "operator:row-compare"
+test rows-of-a-subquery-in-distinct {
+    SELECT DISTINCT s FROM (VALUES (1), (1)) s;
+}
+expect {
+    (1)
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:row-field"
+test field-of-the-row-of-a-subquery {
+    SELECT (s).a FROM (SELECT 1 AS a) s;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup t
+@compat-gap "syntax:whole-row"
+test row-of-a-join-with-an-alias {
+    SELECT row_to_json(j) FROM (t JOIN t t2 USING (a)) j ORDER BY j.a;
+}
+expect {
+    {"a":1,"b":"x","c":1.50,"b":"x","c":1.50}
+    {"a":2,"b":null,"c":null,"b":null,"c":null}
+}
+@sqlstate 0A000
+expect @tursopg error {}
