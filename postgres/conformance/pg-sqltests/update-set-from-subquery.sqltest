@@ -169,6 +169,24 @@ expect error {
     number of columns does not match number of values
 }
 
+@setup targets_and_sources
+test set-two-columns-from-row-default {
+    UPDATE t SET (a, b) = ROW(DEFAULT);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+test set-two-columns-from-row-default-in-on-conflict {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 0, 'z') ON CONFLICT (id) DO UPDATE SET (a, b) = ROW(DEFAULT);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
 test set-columns-in-on-conflict-with-too-many-columns {
     CREATE TABLE t (id int PRIMARY KEY, a int, b text);
     INSERT INTO t VALUES (1, 0, 'z') ON CONFLICT (id) DO UPDATE SET (a, b) = (SELECT 1, 2, 3);
