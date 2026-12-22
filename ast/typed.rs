@@ -430,8 +430,10 @@ pub enum RowSource {
     Function(TypeId),
     /// A subquery, a CTE, VALUES or a function WITH ORDINALITY: no catalog has a type of its rows.
     Query,
-    /// A view, or a virtual table that is not a function call.
-    Other,
+    /// A virtual table that is not a function call, by its name. Example: `pg_class` in the
+    /// PostgreSQL frontend.
+    Virtual(String),
+    View,
 }
 
 /// A table that a database stores.

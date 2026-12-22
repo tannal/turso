@@ -3055,9 +3055,9 @@ fn row_source(table: &Table, namespace: NamespaceRef) -> ast::RowSource {
             VirtualTableType::Function(scan) => ast::RowSource::Function(scan.site.result.ty.id),
             VirtualTableType::Pragma(_)
             | VirtualTableType::External(_)
-            | VirtualTableType::Internal(_) => ast::RowSource::Other,
+            | VirtualTableType::Internal(_) => ast::RowSource::Virtual(table.name.clone()),
         },
-        Table::FromClauseSubquery(subquery) if subquery.is_view => ast::RowSource::Other,
+        Table::FromClauseSubquery(subquery) if subquery.is_view => ast::RowSource::View,
         Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => ast::RowSource::Query,
     }
 }
