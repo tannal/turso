@@ -1733,7 +1733,7 @@ impl DeferredOperation {
                                 None,
                             ));
                         }
-                        // The DEFAULT that CREATE DOMAIN stores names each relation and type
+                        // A DEFAULT or CHECK that CREATE DOMAIN stores names each relation and type
                         // of a regclass or regtype constant by its oid.
                         let sql = match stmt.stmt {
                             PgTypeStmt::CreateDomain { .. } => {
