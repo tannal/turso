@@ -5683,27 +5683,7 @@ pub(super) fn op_auto_commit(
             conn.set_cdc_transaction_id(-1);
         }
         TxOp::Commit => {
-            if had_autocommit {
-                return Err(LimboError::NoActiveTransaction { op: "commit" }.into());
-            }
-            if conn.n_active_writes.load(Ordering::SeqCst) > 0 {
-                return Err(LimboError::StatementsInProgress("cannot commit transaction").into());
-            }
-            if conn.tx_is_poisoned() {
-                // A write statement inside BEGIN was reset/dropped before
-                // it reached Done, and there was no statement savepoint to
-                // undo only that statement. Letting COMMIT proceed would
-                // persist a partial statement, so COMMIT rolls back the
-                // whole transaction and reports the abandoned write.
-                conn.rollback_manual_txn_cleanup(pager, true);
-                vtab_rollback_all(&conn)?;
-                return Err(LimboError::TxError(
-                    "cannot commit - an unfinished write statement was abandoned".to_string(),
-                )
-                .into());
-            }
-            // Pre-check deferred FKs; leave tx open and do NOT clear violations
-            check_deferred_fk_on_commit(&conn)?;
+            check_commit_allowed(&conn, pager)?;
             vtab_commit_all(&conn)?;
             conn.auto_commit.store(true, Ordering::SeqCst);
             conn.set_tx_read_only(false);
@@ -6081,6 +6061,35 @@ fn release_commit_insn() -> Insn {
         concurrent: false,
         read_only: false,
     }
+}
+
+/// Checks that COMMIT can run now, and returns its error if it cannot.
+///
+/// The transaction stays open, except after an abandoned write statement: then
+/// this function rolls back the transaction.
+fn check_commit_allowed(conn: &Connection, pager: &Arc<Pager>) -> Result<()> {
+    if conn.auto_commit.load(Ordering::SeqCst) {
+        return Err(LimboError::NoActiveTransaction { op: "commit" });
+    }
+    if conn.n_active_writes.load(Ordering::SeqCst) > 0 {
+        return Err(LimboError::StatementsInProgress(
+            "cannot commit transaction",
+        ));
+    }
+    if conn.tx_is_poisoned() {
+        // A write statement inside BEGIN was reset/dropped before
+        // it reached Done, and there was no statement savepoint to
+        // undo only that statement. Letting COMMIT proceed would
+        // persist a partial statement, so COMMIT rolls back the
+        // whole transaction and reports the abandoned write.
+        conn.rollback_manual_txn_cleanup(pager, true);
+        vtab_rollback_all(conn)?;
+        return Err(LimboError::TxError(
+            "cannot commit - an unfinished write statement was abandoned".to_string(),
+        ));
+    }
+    // Pre-check deferred FKs; leave tx open and do NOT clear violations
+    check_deferred_fk_on_commit(conn)
 }
 
 fn check_deferred_fk_on_commit(conn: &Connection) -> Result<()> {
