@@ -279,3 +279,43 @@ expect {
     2
     3
 }
+
+test rows-from-refuses-an-aggregate {
+    SELECT * FROM ROWS FROM (count(1), generate_series(1, 2));
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in functions in FROM
+}
+
+test rows-from-refuses-an-aggregate-after-another-function {
+    SELECT * FROM ROWS FROM (generate_series(1, 2), sum(1));
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in functions in FROM
+}
+
+test from-refuses-an-aggregate {
+    SELECT * FROM count(1);
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in functions in FROM
+}
+
+test from-refuses-an-aggregate-of-a-column-on-its-left {
+    SELECT * FROM generate_series(1, 2) g, max(g) m;
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in functions in FROM
+}
+
+test rows-from-refuses-a-window-function {
+    SELECT * FROM ROWS FROM (row_number(), generate_series(1, 2));
+}
+@sqlstate 42809
+expect error {
+    window function row_number requires an OVER clause
+}
