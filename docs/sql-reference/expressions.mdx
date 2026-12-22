@@ -399,12 +399,10 @@ These uses of a row fail with SQLSTATE 0A000, where PostgreSQL accepts them:
 - the row of a subquery, a common table expression, `VALUES` or a catalog table;
 - a field of a row, as `(t).a`, `(t).*` or `a(t)`;
 - a comparison of two rows, and `ORDER BY`, `DISTINCT`, `GROUP BY`, `UNION`, `min` and `max` of rows;
-- the row of the table in a `CHECK` constraint, an index expression or the condition of a partial index;
+- the row of the table in a `CHECK` constraint, a policy, an index expression or the condition of a partial index;
 - the row of a table inside a join in parentheses, as `u` in `t LEFT JOIN (u JOIN v ON u.a = v.a) ON t.a = u.a`;
 - a row in a result that the client asks for in the binary format;
 - a cast to the row type of a table, and `CREATE TABLE ... AS` with a column that is a row.
-
-The row of the table in a policy, as in `CREATE POLICY p ON t USING (t IS NOT NULL)`, fails with SQLSTATE 42703, where PostgreSQL accepts it.
 
 A query that groups its rows does not check the row of a table, as it does not check a column: `SELECT t, count(*) FROM t` gives one row, where PostgreSQL fails with SQLSTATE 42803.
 

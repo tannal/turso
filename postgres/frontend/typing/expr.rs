@@ -281,8 +281,8 @@ impl ParseState<'_> {
             )
             .into());
         };
-        // FIXME(pg-composite): PostgreSQL accepts the row of the table in a CHECK constraint or
-        // an index expression. The printer of stored expressions writes no whole-row Var
+        // FIXME(pg-composite): PostgreSQL accepts the row of the table in a CHECK constraint, a
+        // policy or an index expression. The printer of stored expressions writes no whole-row Var
         // (get_variable), and a stored row needs the dropped columns of the row type. Both
         // replace this refusal. Example: `CREATE TABLE t (a int CHECK (t IS NOT NULL))`.
         if table.is_self_table() {

@@ -557,6 +557,21 @@ expect @tursopg error {
 
 @setup t_and_u
 @compat-gap "syntax:whole-row"
+test row-of-the-table-in-a-policy {
+    CREATE POLICY p ON t USING (t IS NOT NULL);
+    CREATE POLICY q ON t USING (t.* IS NOT NULL);
+    SELECT count(*) FROM t;
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a reference to the row of table "t" in a stored expression is not supported
+}
+
+@setup t_and_u
+@compat-gap "syntax:whole-row"
 test row-of-the-table-in-the-condition-of-a-partial-index {
     CREATE INDEX ti ON t (a) WHERE t IS NOT NULL;
     SELECT count(*) FROM t;

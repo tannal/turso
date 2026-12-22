@@ -950,7 +950,7 @@ fn prepare_policy_expr(
                         "a policy of table \"{table_name}\" can only refer to the columns of that table"
                     );
                 }
-                *expr = policy_column(name, table)?;
+                *expr = policy_column(name, table, name.as_str() == "*")?;
             }
             ast::Expr::DoublyQualified(schema, qualifier, name) => {
                 if resolver.namespace_named(&normalize_ident(
@@ -967,10 +967,15 @@ fn prepare_policy_expr(
                         "a policy of table \"{table_name}\" can only refer to the columns of that table"
                     );
                 }
-                *expr = policy_column(name, table)?;
+                *expr = policy_column(name, table, name.as_str() == "*")?;
             }
             ast::Expr::Id(name) => {
-                *expr = policy_column(name, table)?;
+                let names_table = crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                    &table_name,
+                );
+                *expr = policy_column(name, table, names_table)?;
             }
             ast::Expr::Parameter(_) => {
                 return Err(LimboError::UndefinedParameter(1));
@@ -982,9 +987,13 @@ fn prepare_policy_expr(
     Ok(())
 }
 
-/// Column `name` of `table` as a policy stores it: unqualified and quoted.
-fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
+/// Column `name` of `table` as a policy stores it: unqualified and quoted. When no column has
+/// the name and `names_row`, it is the row of the table, which binding the condition refuses.
+fn policy_column(name: &ast::Name, table: &BTreeTable, names_row: bool) -> Result<ast::Expr> {
     let Some((_, column)) = table.get_column(name.as_str()) else {
+        if names_row {
+            return Ok(ast::Expr::Id(ast::Name::exact(table.name.key())));
+        }
         bail_error!(
             UndefinedColumn,
             "column \"{}\" does not exist",
