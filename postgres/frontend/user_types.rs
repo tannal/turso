@@ -1555,6 +1555,8 @@ pub(crate) fn domain_constraints(
     Ok(turso_core::dialect::DomainConstraints {
         not_null: stored.typnotnull,
         checks,
+        // CREATE DOMAIN refuses a DEFAULT.
+        default: None,
     })
 }
 
@@ -1574,9 +1576,17 @@ fn builtin_domain_constraints(
             domain.typname
         )));
     }
+    // FIXME(pg-catalog): PostgreSQL reads typdefaultbin. Here the text in typdefault, which
+    // PostgreSQL printed from it, is parsed again. Example: `CURRENT_TIMESTAMP(2)` of
+    // information_schema.time_stamp.
+    let default = domain
+        .typdefault
+        .map(|text| turso_pg_parser::type_stmt::domain_default(text).map_err(sql_parse_error))
+        .transpose()?;
     Ok(turso_core::dialect::DomainConstraints {
         not_null: domain.typnotnull,
         checks: Vec::new(),
+        default,
     })
 }
 

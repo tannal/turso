@@ -327,27 +327,36 @@ impl TyperHandle {
         Ok(())
     }
 
-    /// Returns NULL cast to the column's type, for a column with no DEFAULT that INSERT does not
-    /// set. The cast runs the domain's checks. Example: with `CREATE DOMAIN d AS int NOT NULL`
-    /// and a column of type `d`, `INSERT INTO t DEFAULT VALUES` fails.
-    pub(super) fn implicit_null_default(
+    /// Returns the DEFAULT of the column's domain, else NULL, cast to the column's type, for a
+    /// column with no DEFAULT that INSERT does not set. The cast runs the domain's checks, as in
+    /// PostgreSQL's build_column_default. Example: with `CREATE DOMAIN d AS int NOT NULL` and a
+    /// column of type `d`, `INSERT INTO t DEFAULT VALUES` fails.
+    pub(super) fn type_default(
         &self,
         column: &Column,
         resolver: &crate::translate::emitter::Resolver,
     ) -> Result<Option<Expr>> {
-        match &self.0 {
-            Some(_) => {
-                let mut null = Expr::Literal(ast::Literal::Null);
-                crate::translate::expr::bind_column_default(
-                    &mut null,
-                    crate::translate::expr::DefaultBind::Use,
-                    column,
-                    resolver,
-                )?;
-                Ok(Some(null))
-            }
-            None => Ok(None),
+        use crate::translate::expr::{bind_column_default, DefaultBind};
+        if self.0.is_none() {
+            return Ok(None);
         }
+        let mut default = Expr::Literal(ast::Literal::Null);
+        bind_column_default(&mut default, DefaultBind::Use, column, resolver)?;
+        if let Expr::Typed(typed) = &default {
+            if let ast::Typed::CoerceToDomain { ty, .. } = typed.as_ref() {
+                let typer = resolver.catalog.typer();
+                if let Some(mut domain_default) = typer.domain_constraints(*ty)?.default {
+                    bind_column_default(
+                        &mut domain_default,
+                        DefaultBind::Stored,
+                        column,
+                        resolver,
+                    )?;
+                    default = domain_default;
+                }
+            }
+        }
+        Ok(Some(default))
     }
 
     /// Calls [crate::translate::select::assign_insert_source].

@@ -153,7 +153,7 @@ pub trait DialectTyper {
     /// relabel never converts. Storing them in one form replaces this.
     fn relabel_changes_stored_form(&self, ty: ast::TypeId) -> bool;
 
-    /// The NOT NULL and CHECK constraints of a domain. Core emits the checks.
+    /// The NOT NULL and CHECK constraints and the DEFAULT of a domain. Core emits the checks.
     /// Example: `(-1)::posint` fails for `CREATE DOMAIN posint AS int CHECK (VALUE > 0)`.
     fn domain_constraints(&self, domain: ast::TypeId) -> Result<DomainConstraints>;
 }
@@ -181,6 +181,9 @@ pub struct DomainConstraints {
     pub not_null: bool,
     /// The CHECK constraints, in run order.
     pub checks: Vec<DomainCheck>,
+    /// The DEFAULT of the domain, as parsed. Core binds and types it for a column of the domain
+    /// that has no DEFAULT of its own. Example: `CREATE DOMAIN d AS int DEFAULT 7`.
+    pub default: Option<ast::Expr>,
 }
 
 /// One CHECK constraint of a domain.

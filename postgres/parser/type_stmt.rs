@@ -282,20 +282,35 @@ fn type_name_text(name: &pg_query::protobuf::TypeName) -> Result<String, ParseEr
 /// Reads the text of a domain's CHECK constraint. Fails with PostgreSQL's error for a
 /// column other than `VALUE`, a subquery or a parameter. `VALUE` becomes `Id("value")`.
 pub fn domain_check(condition: &str) -> Result<ast::Expr, ParseError> {
-    let sql = format!("SELECT {condition}");
+    domain_expression(condition, refusal_in_domain_check)
+}
+
+/// Reads the text of a domain's DEFAULT. Fails with PostgreSQL's error for a column, a
+/// subquery or a parameter.
+pub fn domain_default(expression: &str) -> Result<ast::Expr, ParseError> {
+    domain_expression(expression, refusal_in_domain_default)
+}
+
+/// Reads the text of an expression of a domain, with `refusal_of` giving the error for a node
+/// that the expression cannot have.
+fn domain_expression(
+    text: &str,
+    refusal_of: fn(&pg_query::protobuf::node::Node) -> Option<ParseError>,
+) -> Result<ast::Expr, ParseError> {
+    let sql = format!("SELECT {text}");
     let parse_result = crate::parse(&sql)?;
     let mut select = match parse_result.protobuf.stmts.as_slice() {
         [statement] => match statement.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()) {
             Some(Node::SelectStmt(select)) => select.clone(),
             _ => {
                 return Err(ParseError::internal_error(
-                    "a domain CHECK is not an expression",
+                    "a domain CHECK or DEFAULT is not an expression",
                 ))
             }
         },
         _ => {
             return Err(ParseError::internal_error(
-                "a domain CHECK is not an expression",
+                "a domain CHECK or DEFAULT is not an expression",
             ))
         }
     };
@@ -303,7 +318,7 @@ pub fn domain_check(condition: &str) -> Result<ast::Expr, ParseError> {
     for target in &mut select.target_list {
         crate::policy_condition::for_each_node(target, &mut |node| {
             if refusal.is_none() {
-                refusal = refusal_in_domain_check(node);
+                refusal = refusal_of(node);
             }
         })?;
     }
@@ -343,6 +358,26 @@ fn refusal_in_domain_check(node: &pg_query::protobuf::node::Node) -> Option<Pars
         Node::SubLink(_) => Some(ParseError::sqlstate(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             "cannot use subquery in check constraint",
+        )),
+        Node::ParamRef(param) => Some(ParseError::sqlstate(
+            ERRCODE_UNDEFINED_PARAMETER,
+            format!("there is no parameter ${}", param.number),
+        )),
+        _ => None,
+    }
+}
+
+/// PostgreSQL's error for `node` in a domain's DEFAULT (transformColumnRef, transformSubLink
+/// and transformParamRef for EXPR_KIND_COLUMN_DEFAULT).
+fn refusal_in_domain_default(node: &pg_query::protobuf::node::Node) -> Option<ParseError> {
+    match node {
+        Node::ColumnRef(_) => Some(ParseError::sqlstate(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "cannot use column reference in DEFAULT expression",
+        )),
+        Node::SubLink(_) => Some(ParseError::sqlstate(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "cannot use subquery in DEFAULT expression",
         )),
         Node::ParamRef(param) => Some(ParseError::sqlstate(
             ERRCODE_UNDEFINED_PARAMETER,

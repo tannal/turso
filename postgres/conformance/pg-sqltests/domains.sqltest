@@ -218,6 +218,16 @@ expect {
     0
 }
 
+# The DEFAULT of the built-in domain information_schema.time_stamp is CURRENT_TIMESTAMP(2).
+test built-in-domain-default-fills-an-omitted-column {
+    CREATE TABLE t (a int, b information_schema.time_stamp);
+    INSERT INTO t (a) VALUES (1);
+    SELECT b IS NOT NULL FROM t;
+}
+expect {
+    t
+}
+
 test domain-rows-of-pg-type {
     CREATE DOMAIN vd AS varchar(3) NOT NULL CHECK (VALUE <> 'x') CONSTRAINT named CHECK (length(VALUE) > 0);
     SELECT t.typname, t.typtype, t.typbasetype::regtype, t.typtypmod, t.typnotnull, t.typinput, t.typoutput, t.typcategory

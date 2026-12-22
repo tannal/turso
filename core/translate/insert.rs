@@ -2452,7 +2452,7 @@ pub(super) fn bound_column_default<'a>(
     }
     Ok(resolver
         .typing
-        .implicit_null_default(column, resolver)?
+        .type_default(column, resolver)?
         .map(Cow::Owned))
 }
 
