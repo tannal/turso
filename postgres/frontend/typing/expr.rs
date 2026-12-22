@@ -5,6 +5,8 @@
 //! The binder calls the typer on a node after its children are typed. So each function here
 //! is the part of a PostgreSQL `transform*` function that runs after the children.
 
+use std::cmp::Ordering;
+
 use turso_ast::typed::{BooleanTest, SqlValueFunction, Strategy};
 use turso_ast::{
     self as ast, CoercionForm, CollationId, ColumnTypes, Datum, Expr, FunctionId,
@@ -332,20 +334,7 @@ impl ParseState<'_> {
                     // a row constructor: `(a, b) < (SELECT 1, 2)` is like `(a, b) < (1, 2)`.
                     let columns = self.cx.subquery_columns(*subquery_id);
                     let largs = row_args(lexpr.clone());
-                    if largs.len() < columns.len() {
-                        return Err(Report::new(
-                            errcodes::ERRCODE_SYNTAX_ERROR,
-                            "subquery has too many columns",
-                        )
-                        .into());
-                    }
-                    if largs.len() > columns.len() {
-                        return Err(Report::new(
-                            errcodes::ERRCODE_SYNTAX_ERROR,
-                            "subquery has too few columns",
-                        )
-                        .into());
-                    }
+                    check_sublink_column_count(largs.len(), columns.len())?;
                     let rargs = subquery_columns_of_row(&rexpr, columns.len());
                     return self.make_row_comparison_op(name, largs, rargs);
                 }
@@ -1182,20 +1171,7 @@ impl ParseState<'_> {
                 })
             })
             .collect();
-        if left_list.len() < right_list.len() {
-            return Err(Report::new(
-                errcodes::ERRCODE_SYNTAX_ERROR,
-                "subquery has too many columns",
-            )
-            .into());
-        }
-        if left_list.len() > right_list.len() {
-            return Err(Report::new(
-                errcodes::ERRCODE_SYNTAX_ERROR,
-                "subquery has too few columns",
-            )
-            .into());
-        }
+        check_sublink_column_count(left_list.len(), right_list.len())?;
         let (mut comparisons, interpretation) =
             self.row_comparison_columns(&OperatorName::unqualified("="), left_list, right_list)?;
         if interpretation.is_some_and(|(cmptype, _)| cmptype != CompareType::Eq) {
@@ -1212,6 +1188,16 @@ impl ParseState<'_> {
         }
         Ok(comparisons)
     }
+}
+
+/// The check in `transformSubLink` that the left side has one value for each subquery column.
+fn check_sublink_column_count(left: usize, columns: usize) -> Result<()> {
+    let message = match left.cmp(&columns) {
+        Ordering::Equal => return Ok(()),
+        Ordering::Less => "subquery has too many columns",
+        Ordering::Greater => "subquery has too few columns",
+    };
+    Err(Report::new(errcodes::ERRCODE_SYNTAX_ERROR, message).into())
 }
 
 /// Port of `transformSQLValueFunction`.
