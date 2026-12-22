@@ -339,6 +339,23 @@ expect error {
 }
 
 @setup rows
+test mode-star-with-within-group {
+    SELECT mode(*) WITHIN GROUP (ORDER BY x) FROM os;
+}
+expect {
+    2
+}
+
+@setup rows
+test count-star-with-within-group {
+    SELECT count(*) WITHIN GROUP (ORDER BY x) FROM os;
+}
+@sqlstate 42809
+expect error {
+    count is not an ordered-set aggregate, so it cannot have WITHIN GROUP
+}
+
+@setup rows
 test mode-with-two-keys {
     SELECT mode() WITHIN GROUP (ORDER BY x, x) FROM os;
 }
