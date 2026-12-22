@@ -287,7 +287,8 @@ The "current value" reachable from a fresh connection depends on mode:
 ## Reading a sequence
 
 A sequence can be read in `FROM` like a table. It has one row with the columns
-`last_value`, `log_cnt` and `is_called`. `log_cnt` is always 0.
+`last_value`, `log_cnt` and `is_called`. `log_cnt` is always 0. The PostgreSQL frontend
+refuses to read `log_cnt`, also through `*`, when `is_called` is true.
 
 ```sql
 CREATE SEQUENCE s START 10;

@@ -730,19 +730,12 @@ expect error {
     conflicting or redundant options
 }
 
-# In PostgreSQL, log_cnt is the number of nextval calls left before the next
-# WAL record for the sequence. tursopg has no such counter.
-@compat-gap "syntax:sequence-relation"
 test sequence-is-a-relation-with-start-state {
     CREATE SEQUENCE rel_fresh;
     SELECT last_value, log_cnt, is_called FROM rel_fresh;
 }
 expect {
     1|0|f
-}
-@sqlstate 0A000
-expect @tursopg error {
-    reading log_cnt of a sequence is not supported
 }
 
 test sequence-relation-follows-nextval {
@@ -797,9 +790,6 @@ expect {
     7|f
 }
 
-# In PostgreSQL, log_cnt is the number of nextval calls left before the next
-# WAL record for the sequence. tursopg has no such counter.
-@compat-gap "syntax:sequence-relation"
 test sequence-relation-star {
     CREATE SEQUENCE rel_star START 3;
     SELECT * FROM rel_star;
@@ -807,9 +797,49 @@ test sequence-relation-star {
 expect {
     3|0|f
 }
+
+test sequence-relation-star-after-setval-with-is-called-false {
+    CREATE SEQUENCE rel_star_set;
+    SELECT nextval('rel_star_set');
+    SELECT setval('rel_star_set', 5, false);
+    SELECT * FROM rel_star_set;
+}
+expect {
+    1
+    5
+    5|0|f
+}
+
+# In PostgreSQL, log_cnt is the number of nextval calls left before the next
+# WAL record for the sequence. tursopg has no such counter.
+@compat-gap "syntax:sequence-relation"
+test sequence-relation-star-after-nextval {
+    CREATE SEQUENCE rel_star_next;
+    SELECT nextval('rel_star_next');
+    SELECT * FROM rel_star_next;
+}
+expect {
+    1
+    1|32|t
+}
 @sqlstate 0A000
 expect @tursopg error {
-    reading log_cnt of a sequence is not supported
+    reading log_cnt of a sequence after its first nextval or setval is not supported
+}
+
+@compat-gap "syntax:sequence-relation"
+test sequence-relation-star-after-setval {
+    CREATE SEQUENCE rel_star_called;
+    SELECT setval('rel_star_called', 1);
+    SELECT * FROM rel_star_called;
+}
+expect {
+    1
+    1|0|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    reading log_cnt of a sequence after its first nextval or setval is not supported
 }
 
 test sequence-relation-columns-have-the-types-of-pg-attribute {
@@ -1100,7 +1130,6 @@ expect {
     nextval('"Dep_Mixed"'::regclass)|Dep_Mixed|n
 }
 
-@compat-gap "syntax:sequence-relation"
 test sequence-relation-found-in-a-later-search-path-schema {
     CREATE SCHEMA rel_sp_a;
     CREATE SCHEMA rel_sp_b;
@@ -1111,8 +1140,6 @@ test sequence-relation-found-in-a-later-search-path-schema {
 expect {
     9|0|f
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test sequence-relation-found-in-a-later-search-path-schema-by-its-columns {
     CREATE SCHEMA rel_sp_a;
@@ -1125,7 +1152,6 @@ expect {
     9|f
 }
 
-@compat-gap "syntax:sequence-relation"
 test sequence-relation-hides-a-table-of-the-same-name-in-a-later-schema {
     CREATE SCHEMA rel_hide_a;
     CREATE SCHEMA rel_hide_b;
@@ -1138,8 +1164,6 @@ test sequence-relation-hides-a-table-of-the-same-name-in-a-later-schema {
 expect {
     7|0|f
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test sequence-relation-hides-a-table-of-the-same-name-in-a-later-schema-by-its-columns {
     CREATE SCHEMA rel_hide_a;

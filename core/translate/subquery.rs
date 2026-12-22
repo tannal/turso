@@ -1502,7 +1502,7 @@ fn emit_from_clause_table(
         from_clause_has_right_or_full_join,
     )?;
     let table_reference = &mut tables.joined_tables_mut()[table_index];
-    check_sequence_columns_read(table_reference, &t_ctx.resolver)?;
+    emit_sequence_log_cnt_check(program, table_reference, &t_ctx.resolver)?;
     // As in SQLite, the MATERIALIZE step that fills a subquery's table comes
     // before the step that reads the table. A coroutine's body stays below the
     // step that reads it.
@@ -1619,11 +1619,17 @@ pub(super) fn emit_sequence_state_reads(
     Ok(())
 }
 
-/// Calls [crate::dialect::DialectChecks::check_reads_sequence_log_cnt] when `table` is a
-/// sequence in FROM and the statement reads its `log_cnt`. This runs when the table is
-/// emitted. Before that, `col_used_mask` does not include columns that only a correlated
-/// subquery reads.
-fn check_sequence_columns_read(table: &JoinedTable, resolver: &Resolver) -> Result<()> {
+/// Refuses a read of `log_cnt` of a sequence in FROM as the dialect says
+/// ([crate::dialect::DialectChecks::check_reads_log_cnt_of_called_sequence]). The statement
+/// fails when it runs, because `log_cnt` is known (0) while `is_called` is false.
+///
+/// This runs when the table is emitted. Before that, `col_used_mask` does not include columns
+/// that only a correlated subquery reads.
+fn emit_sequence_log_cnt_check(
+    program: &mut ProgramBuilder,
+    table: &JoinedTable,
+    resolver: &Resolver,
+) -> Result<()> {
     const LOG_CNT_COLUMN: usize = 1;
     let Table::FromClauseSubquery(subquery) = &table.table else {
         return Ok(());
@@ -1631,14 +1637,29 @@ fn check_sequence_columns_read(table: &JoinedTable, resolver: &Resolver) -> Resu
     let Plan::Select(plan) = subquery.plan.as_ref() else {
         return Ok(());
     };
-    if plan.sequence_state.is_some() && table.col_used_mask.get(LOG_CNT_COLUMN) {
-        resolver
-            .catalog
-            .dialect
-            .checks()
-            .check_reads_sequence_log_cnt()?;
+    let Some(read) = &plan.sequence_state else {
+        return Ok(());
+    };
+    if !table.col_used_mask.get(LOG_CNT_COLUMN) {
+        return Ok(());
     }
-    Ok(())
+    turso_assert!(read.emitted, "the query reads its sequences first");
+    let checks = resolver.catalog.dialect.checks();
+    match checks.check_reads_log_cnt_of_called_sequence() {
+        Ok(()) => Ok(()),
+        Err(crate::LimboError::NotSupported(message)) => {
+            let not_called = program.allocate_label();
+            program.emit_insn(Insn::IfNot {
+                reg: read.is_called,
+                target_pc: not_called,
+                jump_if_null: false,
+            });
+            program.emit_insn(Insn::NotSupported { message });
+            program.preassign_label_to_next_insn(not_called);
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Allocates the cursors that a LATERAL subquery reads, and chooses how a table

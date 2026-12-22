@@ -567,7 +567,7 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    fn check_reads_sequence_log_cnt(&self) -> Result<()> {
+    fn check_reads_log_cnt_of_called_sequence(&self) -> Result<()> {
         Ok(())
     }
 

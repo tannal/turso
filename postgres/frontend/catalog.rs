@@ -970,11 +970,13 @@ impl DialectChecks for PostgresDialect {
     }
 
     // FIXME(pg-sequence-wal): in PostgreSQL, log_cnt is the number of nextval calls left
-    // before it writes the next WAL record for the sequence. Core has no such counter.
-    // A counter that core updates the same way would replace this refusal.
-    fn check_reads_sequence_log_cnt(&self) -> Result<()> {
+    // before it writes the next WAL record for the sequence. Core has no such counter, and
+    // last_value does not give it: log_cnt is 32 after `nextval('s')` and 0 after
+    // `setval('s', 1)`. A checkpoint also changes what the next nextval stores.
+    fn check_reads_log_cnt_of_called_sequence(&self) -> Result<()> {
         Err(turso_core::LimboError::NotSupported(
-            "reading log_cnt of a sequence is not supported".to_string(),
+            "reading log_cnt of a sequence after its first nextval or setval is not supported"
+                .to_string(),
         ))
     }
 
