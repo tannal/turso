@@ -21,6 +21,20 @@ pub use ast::typed::{
     ResultListUse, SequenceFunction, Strategy, UnifyKind,
 };
 
+/// The name and the type of each column of one call of a function item in FROM.
+pub type CallColumns = Vec<(String, ast::ValueType)>;
+
+/// One call of a function item in FROM, for [StatementTyper::function_columns].
+#[derive(Debug, Clone, Copy)]
+pub struct FunctionItemCall<'a> {
+    /// The typed call, after [StatementTyper::finish_expr].
+    pub call: &'a ast::Expr,
+    /// The function name as written.
+    pub name: &'a str,
+    /// The column definition list `AS (a int, b text)` of the call, or no columns.
+    pub definitions: &'a [ast::ColumnDefinition],
+}
+
 /// A dialect's type system, returned by [super::Dialect::typer]. SQLite has none.
 /// A `*_code` method returns a 0A000 error if the dialect cannot run what was asked for.
 #[turso_macros::delegatable(module = crate::dialect::typer)]
@@ -294,17 +308,20 @@ pub trait StatementTyper {
         context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
 
-    /// The table name and the columns of a function call in FROM.
+    /// The table name and the columns of a function item in FROM: one list for each call, and
+    /// with WITH ORDINALITY one more list with the ordinality column.
     /// Example: `FROM generate_series(1, 3) AS g(n)` is a table `g` with one int4 column `n`.
-    /// `call` is the typed call, after [Self::finish_expr].
+    /// `ROWS FROM` gives several calls.
+    /// - `ordinality`: WITH ORDINALITY.
+    /// - `aliases`: the column alias list `AS t(a, b)`, across the columns of all calls.
     fn function_columns(
         &self,
-        call: &ast::Expr,
-        name: &str,
+        calls: &[FunctionItemCall<'_>],
         alias: Option<&str>,
-        columns: Option<&ast::TableCallColumns>,
+        ordinality: bool,
+        aliases: &[ast::Name],
         context: &dyn ast::ColumnTypes,
-    ) -> Result<(String, Vec<(String, ast::ValueType)>)>;
+    ) -> Result<(String, Vec<CallColumns>)>;
 
     /// The type and the collation of a typed expression.
     /// Example: int4 for `a + 1` when `a` is an int4 column.

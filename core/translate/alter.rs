@@ -4032,6 +4032,7 @@ impl TriggerColumnRename<'_> {
                     )?;
                 }
             }
+            ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
             ast::SelectTable::Table(_, _, _) => {}
         }
 
@@ -4791,6 +4792,7 @@ impl DropColumnCheck<'_> {
                 }
                 Ok(None)
             }
+            ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
             ast::SelectTable::Table(..) => Ok(None),
         }
     }
@@ -4814,6 +4816,7 @@ impl DropColumnCheck<'_> {
             ast::SelectTable::TableCall(qualified_name, _, alias, _) => {
                 self.qualified_table_visible_columns(qualified_name, alias.as_ref())
             }
+            ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
             ast::SelectTable::Select { select, .. } => {
                 collect_select_output_columns(self.resolver.schema().ident_rules(), select)
             }
@@ -4996,6 +4999,7 @@ fn collect_select_table_visible_columns_from_output(
 ) -> Vec<String> {
     match select_table {
         ast::SelectTable::Table(..) | ast::SelectTable::TableCall(..) => Vec::new(),
+        ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
         ast::SelectTable::Select { select, .. } => collect_select_output_columns(rules, select),
         ast::SelectTable::Sub(from_clause, _) => {
             collect_from_clause_output_columns(rules, from_clause)

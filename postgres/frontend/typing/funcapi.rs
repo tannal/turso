@@ -4,8 +4,7 @@
 //! Example: `SELECT * FROM generate_series(1, 3) AS g` has one integer column named `g`.
 
 use turso_ast::{
-    CollationId, ColumnConstraint, ColumnTypes, DialectType, Expr, TableCallColumns, Typed,
-    ValueType,
+    CollationId, ColumnConstraint, ColumnTypes, DialectType, Expr, Name, Typed, ValueType,
 };
 use turso_pg_catalog::errcodes;
 
@@ -18,6 +17,7 @@ use crate::typing::catalog::{Oid, ProcRow};
 use crate::typing::nodes::{as_typed, dialect_type};
 use crate::typing::oids::*;
 use crate::typing::typer::StatementTyperState;
+use turso_core::dialect::{CallColumns, FunctionItemCall};
 use turso_core::Result;
 
 /// The argument modes (OUT, INOUT, TABLE) whose arguments are result columns.
@@ -36,31 +36,91 @@ enum TypeFuncClass {
 }
 
 impl StatementTyperState {
-    /// The table name and columns of a function call in FROM.
-    /// - `call`: the typed call node, with its collations.
-    /// - `name`: the function name as written.
+    /// The table name and the columns of each call of a function item in FROM, and with
+    /// WITH ORDINALITY a last list with the ordinality column.
+    /// - `calls`: each typed call node, with its collations, its function name as written and
+    ///   its column definition list.
+    /// - `aliases`: the column alias list, across the columns of all calls.
     pub(crate) fn function_columns(
         &self,
-        call: &Expr,
-        name: &str,
+        calls: &[FunctionItemCall<'_>],
         alias: Option<&str>,
-        columns: Option<&TableCallColumns>,
+        ordinality: bool,
+        aliases: &[Name],
         context: &dyn ColumnTypes,
-    ) -> Result<(String, Vec<(String, ValueType)>)> {
+    ) -> Result<(String, Vec<CallColumns>)> {
+        // The function names without their schema.
+        let funcnames: Vec<&str> = calls
+            .iter()
+            .map(|call| {
+                call.name
+                    .rsplit_once('.')
+                    .map_or(call.name, |(_, name)| name)
+            })
+            .collect();
+        let mut tupdescs = Vec::with_capacity(calls.len() + usize::from(ordinality));
+        for (call, funcname) in calls.iter().zip(&funcnames) {
+            tupdescs.push(self.function_tupdesc(
+                call.call,
+                funcname,
+                alias,
+                calls.len(),
+                call.definitions,
+                context,
+            )?);
+        }
+        if ordinality {
+            tupdescs.push(vec![(
+                "ordinality".to_string(),
+                ValueType {
+                    ty: dialect_type(INT8OID, -1),
+                    collation: CollationId::NONE,
+                },
+            )]);
+        }
+        let totalatts: usize = tupdescs.iter().map(Vec::len).sum();
+        if (calls.len() > 1 || ordinality) && totalatts > MAX_TUPLE_ATTRIBUTE_NUMBER {
+            return Err(Report::new(
+                errcodes::ERRCODE_TOO_MANY_COLUMNS,
+                format!(
+                    "functions in FROM can return at most {MAX_TUPLE_ATTRIBUTE_NUMBER} columns"
+                ),
+            )
+            .into());
+        }
+
+        // The aliases rename the first columns.
+        let eref = alias.unwrap_or(funcnames[0]).to_string();
+        if aliases.len() > totalatts {
+            return Err(Report::new(
+                errcodes::ERRCODE_INVALID_COLUMN_REFERENCE,
+                format!(
+                    "table \"{eref}\" has {totalatts} columns available but {} columns specified",
+                    aliases.len()
+                ),
+            )
+            .into());
+        }
+        for ((name, _), alias) in tupdescs.iter_mut().flatten().zip(aliases) {
+            *name = alias.as_str().to_string();
+        }
+        Ok((eref, tupdescs))
+    }
+
+    /// The columns of one call of a function item in FROM, of `nfuncs` calls.
+    fn function_tupdesc(
+        &self,
+        call: &Expr,
+        funcname: &str,
+        alias: Option<&str>,
+        nfuncs: usize,
+        coldeflist: &[turso_ast::ColumnDefinition],
+        context: &dyn ColumnTypes,
+    ) -> Result<Vec<(String, ValueType)>> {
         let Some(Typed::Func { function, .. }) = as_typed(call) else {
             unreachable!(
                 "core writes a Func node for a call in FROM, also for one that returns a set"
             );
-        };
-        // The function name without its schema.
-        let funcname = name.rsplit_once('.').map_or(name, |(_, name)| name);
-        let (aliases, coldeflist, ordinality) = match columns {
-            Some(columns) => (
-                columns.aliases.as_slice(),
-                columns.definitions.as_slice(),
-                columns.ordinality,
-            ),
-            None => (&[][..], &[][..], false),
         };
         let procform = self.typer.proc_row(function.0)?;
         let result = self.value_type(call, context)?;
@@ -92,7 +152,7 @@ impl StatementTyperState {
             .into());
         }
 
-        let mut tupdesc: Vec<(String, ValueType)> = match functypclass {
+        Ok(match functypclass {
             TypeFuncClass::Composite(out) => out
                 .into_iter()
                 .map(|(name, ty)| {
@@ -108,7 +168,7 @@ impl StatementTyperState {
                 .collect(),
             TypeFuncClass::Scalar => {
                 vec![(
-                    self.choose_scalar_function_alias(&procform, funcname, alias),
+                    self.choose_scalar_function_alias(&procform, funcname, alias, nfuncs),
                     result,
                 )]
             }
@@ -123,45 +183,7 @@ impl StatementTyperState {
                 )
                 .into());
             }
-        };
-        if ordinality {
-            tupdesc.push((
-                "ordinality".to_string(),
-                ValueType {
-                    ty: dialect_type(INT8OID, -1),
-                    collation: CollationId::NONE,
-                },
-            ));
-        }
-
-        // The aliases rename the first columns.
-        let eref = alias.unwrap_or(funcname).to_string();
-        if aliases.len() > tupdesc.len() {
-            return Err(Report::new(
-                errcodes::ERRCODE_INVALID_COLUMN_REFERENCE,
-                format!(
-                    "table \"{eref}\" has {} columns available but {} columns specified",
-                    tupdesc.len(),
-                    aliases.len()
-                ),
-            )
-            .into());
-        }
-        for ((name, _), alias) in tupdesc.iter_mut().zip(aliases) {
-            *name = alias.as_str().to_string();
-        }
-        // FIXME(pg-range-function): PostgreSQL allows `f() AS x(a, a)` and fails only when
-        // `a` is read. Core finds a column of a function in FROM by name. Lookup by
-        // position replaces this refusal.
-        for (i, (name, _)) in tupdesc.iter().enumerate() {
-            if tupdesc[..i].iter().any(|(earlier, _)| earlier == name) {
-                return Err(Report::unsupported(
-                    "two columns with the same name in a function in FROM is not supported",
-                )
-                .into());
-            }
-        }
-        Ok((eref, tupdesc))
+        })
     }
 
     /// Port of `get_expr_result_type`, after the call's polymorphic types are resolved.
@@ -229,17 +251,21 @@ impl StatementTyperState {
         Ok(Some(out))
     }
 
-    /// Port of `chooseScalarFunctionAlias` for one function.
+    /// Port of `chooseScalarFunctionAlias` for a call of an item with `nfuncs` calls.
     fn choose_scalar_function_alias(
         &self,
         procform: &ProcRow,
         funcname: &str,
         alias: Option<&str>,
+        nfuncs: usize,
     ) -> String {
         if let Some(name) = get_func_result_name(procform) {
             return name.to_string();
         }
-        alias.unwrap_or(funcname).to_string()
+        match alias {
+            Some(alias) if nfuncs == 1 => alias.to_string(),
+            _ => funcname.to_string(),
+        }
     }
 
     /// The columns of a column definition list, each with its declared type and collation.

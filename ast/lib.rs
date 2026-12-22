@@ -1376,6 +1376,33 @@ pub enum SelectTable {
     },
     /// subquery
     Sub(FromClause, Option<As>),
+    /// PostgreSQL's `ROWS FROM (f(..), g(..))` with several calls, which run side by side. No
+    /// view or trigger has one: SQLite has no such syntax, and the PostgreSQL frontend stores no
+    /// query of a view or a trigger.
+    RowsFrom(Box<RowsFrom>),
+}
+
+/// The calls and the clauses of a `ROWS FROM` with several calls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RowsFrom {
+    pub calls: Vec<RowsFromCall>,
+    pub alias: Option<As>,
+    /// `WITH ORDINALITY`: one more column, the number of the row.
+    pub ordinality: bool,
+    /// The column alias list `AS t(a, b)`, across the columns of all calls.
+    pub aliases: Vec<Name>,
+}
+
+/// One call of a `ROWS FROM`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RowsFromCall {
+    pub name: QualifiedName,
+    pub args: Vec<Box<Expr>>,
+    /// The column definition list `f() AS (a int, b text)`, for a function that
+    /// returns `record`.
+    pub definitions: Vec<ColumnDefinition>,
 }
 
 /// The clauses of a function in FROM that name or add its columns

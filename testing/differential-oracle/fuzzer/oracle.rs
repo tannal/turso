@@ -1433,6 +1433,7 @@ fn from_items(
                 Vec::new(),
             ),
             SelectTable::Sub(_, as_) => (alias(as_), Vec::new()),
+            SelectTable::RowsFrom(..) => unreachable!("the SQLite parser writes no ROWS FROM"),
         };
         items.push(FromItem {
             name,

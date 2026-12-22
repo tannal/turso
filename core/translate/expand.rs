@@ -478,6 +478,13 @@ impl RecursiveRefCounter<'_> {
                 }
                 count
             }
+            // A function name in ROWS FROM is never the name of a CTE.
+            ast::SelectTable::RowsFrom(rows_from) => rows_from
+                .calls
+                .iter()
+                .flat_map(|call| &call.args)
+                .map(|arg| self.count_expr(arg, scope))
+                .sum(),
             ast::SelectTable::Select {
                 select: subselect, ..
             } => self.count_select(subselect, scope),
@@ -559,7 +566,7 @@ impl RecursiveRefCounter<'_> {
                             && !scope.iter().any(|(scope_name, _)| *scope_name == name),
                     )
                 }
-                ast::SelectTable::Select { .. } => 0,
+                ast::SelectTable::Select { .. } | ast::SelectTable::RowsFrom(_) => 0,
                 ast::SelectTable::Sub(from, _) => {
                     count_direct_in_from_table(counter, &from.select, scope)
                         + from
@@ -1189,7 +1196,9 @@ fn parse_from_clause_table(
             from_scope,
             connection,
         ),
-        ast::SelectTable::Table(..) | ast::SelectTable::TableCall(..) => parse_named_table(
+        ast::SelectTable::Table(..)
+        | ast::SelectTable::TableCall(..)
+        | ast::SelectTable::RowsFrom(..) => parse_named_table(
             table,
             resolver,
             binder,
@@ -1231,6 +1240,7 @@ fn replace_select_table_alias(
             alias: table_alias, ..
         }
         | ast::SelectTable::Sub(_, table_alias) => *table_alias = alias,
+        ast::SelectTable::RowsFrom(rows_from) => rows_from.alias = alias,
     }
     table
 }
@@ -1261,14 +1271,18 @@ fn parse_named_table(
             connection,
         ),
         // In a typed dialect the typer chooses the function, and the scan calls it.
-        ast::SelectTable::TableCall(..) if resolver.typing.has_typer() => parse_function_table(
-            table,
-            resolver,
-            binder,
-            table_references,
-            from_scope,
-            connection,
-        ),
+        ast::SelectTable::TableCall(..) | ast::SelectTable::RowsFrom(..)
+            if resolver.typing.has_typer() =>
+        {
+            parse_function_table(
+                table,
+                resolver,
+                binder,
+                table_references,
+                from_scope,
+                connection,
+            )
+        }
         ast::SelectTable::TableCall(qualified_name, args, maybe_alias, columns) => {
             assert!(
                 columns.is_none(),
@@ -1291,8 +1305,9 @@ fn parse_named_table(
     }
 }
 
-/// Plans a FROM function call in a typed dialect. The arguments can read the tables on the
-/// left and the outer queries' tables. The main loop evaluates them for each left row.
+/// Plans a FROM function call, or a ROWS FROM with several calls, in a typed dialect. The
+/// arguments can read the tables on the left and the outer queries' tables. The main loop
+/// evaluates them for each left row.
 #[inline(never)]
 fn parse_function_table(
     table: Box<ast::SelectTable>,
@@ -1302,8 +1317,23 @@ fn parse_function_table(
     from_scope: &BindScope,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let ast::SelectTable::TableCall(qualified_name, args, alias, columns) = *table else {
-        unreachable!("the table is a function call");
+    // A function call is a ROWS FROM with one call.
+    let rows_from = match *table {
+        ast::SelectTable::TableCall(name, args, alias, columns) => {
+            let columns = columns.map(|columns| *columns).unwrap_or_default();
+            ast::RowsFrom {
+                calls: vec![ast::RowsFromCall {
+                    name,
+                    args,
+                    definitions: columns.definitions,
+                }],
+                alias,
+                ordinality: columns.ordinality,
+                aliases: columns.aliases,
+            }
+        }
+        ast::SelectTable::RowsFrom(rows_from) => *rows_from,
+        _ => unreachable!("the table is a function call or ROWS FROM"),
     };
     let typing = resolver.typing.typer();
     // FIXME(pg-range-function): a subquery in an argument belongs to this FROM clause's query,
@@ -1314,46 +1344,55 @@ fn parse_function_table(
         completion: crate::translate::expr::FinishMode::ByCaller,
         ..*from_scope
     };
-    let mut call = Expr::FunctionCall {
-        name: qualified_name.name.clone(),
-        distinctness: None,
-        args,
-        order_by: Vec::new(),
-        within_group: Vec::new(),
-        filter_over: ast::FunctionTail {
-            filter_clause: None,
-            over_clause: None,
-        },
-        schema_expr: Default::default(),
-    };
-    let Expr::FunctionCall { args, .. } = &mut call else {
-        unreachable!("the call was just made");
-    };
-    for argument in args.iter_mut() {
-        bind_names_and_subqueries(
-            argument,
-            Some(table_references),
-            &argument_scope,
-            resolver,
-            binder,
-            connection,
-        )?;
+    let mut calls = Vec::with_capacity(rows_from.calls.len());
+    for written in rows_from.calls {
+        let mut call = Expr::FunctionCall {
+            name: written.name.name.clone(),
+            distinctness: None,
+            args: written.args,
+            order_by: Vec::new(),
+            within_group: Vec::new(),
+            filter_over: ast::FunctionTail {
+                filter_clause: None,
+                over_clause: None,
+            },
+            schema_expr: Default::default(),
+        };
+        let Expr::FunctionCall { args, .. } = &mut call else {
+            unreachable!("the call was just made");
+        };
+        for argument in args.iter_mut() {
+            bind_names_and_subqueries(
+                argument,
+                Some(table_references),
+                &argument_scope,
+                resolver,
+                binder,
+                connection,
+            )?;
+        }
+        if !arguments_query.subqueries.borrow().is_empty() {
+            return Err(crate::LimboError::NotSupported(
+                "a subquery in an argument of a function in FROM is not supported".to_string(),
+            ));
+        }
+        let chosen = typing.resolve_call(&mut call, Some(&*table_references))?;
+        calls.push(BoundFunctionCall {
+            call,
+            chosen,
+            name: written.name.name.as_str().to_string(),
+            definitions: written.definitions,
+        });
     }
-    if !arguments_query.subqueries.borrow().is_empty() {
-        return Err(crate::LimboError::NotSupported(
-            "a subquery in an argument of a function in FROM is not supported".to_string(),
-        ));
-    }
-    let chosen = typing.resolve_call(&mut call, Some(&*table_references))?;
-    let alias_name = alias
+    let alias_name = rows_from
+        .alias
         .as_ref()
         .map(|alias| normalize_ident(resolver.schema().ident_rules(), alias.name().as_str()));
     let table = function_scan_table(
-        call,
-        &chosen,
-        qualified_name.name.as_str(),
+        calls,
         alias_name,
-        columns.as_deref(),
+        rows_from.ordinality,
+        &rows_from.aliases,
         resolver,
         binder,
         table_references,
@@ -1362,81 +1401,57 @@ fn parse_function_table(
     Ok(())
 }
 
-/// The scan table for the function call `call`, whose arguments are bound and typed.
-/// - `chosen`: the function that the typer chose.
+/// A call of a function item in FROM whose arguments are bound, with the function that the
+/// typer chose for it.
+pub(super) struct BoundFunctionCall {
+    pub(super) call: Expr,
+    pub(super) chosen: crate::dialect::CallResolution,
+    /// The function name as written.
+    pub(super) name: String,
+    /// The column definition list `AS (a int, ..)` of the call, or no columns.
+    pub(super) definitions: Vec<ast::ColumnDefinition>,
+}
+
+/// The scan table for the function calls `calls`, whose arguments are bound. Several calls run
+/// side by side, as in `ROWS FROM (f(..), g(..))`.
+/// - `ordinality`: WITH ORDINALITY.
+/// - `aliases`: the column alias list, across the columns of all calls.
 /// - `table_references`: the names that the arguments can read.
-#[expect(clippy::too_many_arguments)]
 pub(super) fn function_scan_table(
-    call: Expr,
-    chosen: &crate::dialect::CallResolution,
-    name: &str,
+    mut calls: Vec<BoundFunctionCall>,
     alias_name: Option<String>,
-    columns: Option<&ast::TableCallColumns>,
+    ordinality: bool,
+    aliases: &[ast::Name],
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     table_references: &TableReferences,
 ) -> Result<JoinedTable> {
     let typing = resolver.typing.typer();
     let tables = Some(table_references);
-    let returns_set = match chosen.kind {
-        crate::dialect::CallKind::SetReturning => true,
-        // A function that returns one value is a one-row scan.
-        crate::dialect::CallKind::Scalar => false,
-        crate::dialect::CallKind::Aggregate | crate::dialect::CallKind::Window => {
-            unreachable!("a call with no OVER in FROM is not an aggregate: binding refused it")
-        }
-    };
-    let mut call = if returns_set {
-        let Expr::FunctionCall { args, .. } = call else {
-            unreachable!("the typer keeps the node of a call that returns a set");
-        };
-        let crate::dialect::CallTarget::Function(function) = chosen.target else {
-            unreachable!("the typer resolves a call that returns a set to a function");
-        };
-        // Build a call node so that the typer sets its collations like for any call.
-        Expr::Typed(Box::new(ast::Typed::Func {
-            function,
-            args: args.into_iter().map(|argument| *argument).collect(),
-            result: chosen.result.ty,
-            collation: ast::CollationId::NONE,
-            input_collation: ast::CollationId::NONE,
-            format: ast::CoercionForm::ExplicitCall,
-        }))
-    } else {
-        match call {
-            Expr::Typed(typed) if matches!(*typed, ast::Typed::Func { .. }) => Expr::Typed(typed),
-            // FIXME(pg-range-function): PostgreSQL runs a function-style cast such as
-            // `int4('5')` in FROM as a one-row scan. Our scan runs only functions.
-            _ => {
-                return Err(crate::LimboError::NotSupported(
-                    "a cast in FROM is not supported".to_string(),
-                ));
-            }
-        }
-    };
-    typing.finish_expr(
-        &mut call,
-        crate::dialect::ExprClauseKind::FromFunction,
+    for bound in &mut calls {
+        bound.type_call(resolver, tables)?;
+    }
+    let (table_name, call_columns) = typing.function_columns(
+        &calls
+            .iter()
+            .map(|bound| crate::dialect::FunctionItemCall {
+                call: &bound.call,
+                name: &bound.name,
+                definitions: &bound.definitions,
+            })
+            .collect::<Vec<_>>(),
+        alias_name.as_deref(),
+        ordinality,
+        aliases,
         tables,
     )?;
-    let (table_name, named_columns) =
-        typing.function_columns(&call, name, alias_name.as_deref(), columns, tables)?;
-    let Expr::Typed(call) = call else {
-        unreachable!("finish keeps the node of a call");
-    };
-    let ast::Typed::Func {
-        function,
-        args,
-        input_collation,
-        ..
-    } = *call
-    else {
-        unreachable!("finish keeps the node of a call");
-    };
-    let ordinality = columns.is_some_and(|columns| columns.ordinality);
-    let function_column_count = named_columns.len() - usize::from(ordinality);
-    let mut table_columns = Vec::with_capacity(named_columns.len());
-    for (name, ty) in &named_columns {
+    crate::turso_assert_eq!(
+        call_columns.len(),
+        calls.len() + usize::from(ordinality),
+        "the typer gives the columns of each call, and the ordinality column"
+    );
+    let mut table_columns = Vec::new();
+    for (name, ty) in call_columns.iter().flatten() {
         let mut column = Column::new(
             name.clone(),
             String::new(),
@@ -1450,33 +1465,49 @@ pub(super) fn function_scan_table(
         table_columns.push(column);
     }
     let typer = resolver.catalog.typer();
-    let site = crate::dialect::CallSite {
-        function: Some(function),
-        arguments: args
-            .iter()
-            .map(|argument| typing.value_type(argument, tables))
-            .collect(),
-        result: chosen.result,
-        input_collation,
-    };
-    let scan = crate::vtab::FunctionScan {
-        site,
-        code: typer.table_func(function)?,
-        strict: typer.function_info(function).strict,
-        returns_set,
-        columns: named_columns[..function_column_count]
-            .iter()
-            .map(|(_, ty)| *ty)
-            .collect(),
-        definitions: columns
-            .filter(|columns| !columns.definitions.is_empty())
-            .map(|columns| {
-                columns
+    let mut scan_calls = Vec::with_capacity(calls.len());
+    let mut scan_args = Vec::new();
+    for (bound, columns) in calls.into_iter().zip(&call_columns) {
+        let returns_set = bound.returns_set();
+        let Expr::Typed(call) = bound.call else {
+            unreachable!("finish keeps the node of a call");
+        };
+        let ast::Typed::Func {
+            function,
+            args,
+            input_collation,
+            ..
+        } = *call
+        else {
+            unreachable!("finish keeps the node of a call");
+        };
+        let site = crate::dialect::CallSite {
+            function: Some(function),
+            arguments: args
+                .iter()
+                .map(|argument| typing.value_type(argument, tables))
+                .collect(),
+            result: bound.chosen.result,
+            input_collation,
+        };
+        scan_calls.push(crate::vtab::FunctionScanCall {
+            site,
+            code: typer.table_func(function)?,
+            strict: typer.function_info(function).strict,
+            returns_set,
+            columns: columns.iter().map(|(_, ty)| *ty).collect(),
+            definitions: (!bound.definitions.is_empty()).then(|| {
+                bound
                     .definitions
                     .iter()
                     .map(|definition| definition.col_name.as_str().to_string())
                     .collect()
             }),
+        });
+        scan_args.extend(args);
+    }
+    let scan = crate::vtab::FunctionScan {
+        calls: scan_calls,
         ordinality,
     };
     let table = Table::Virtual(Arc::new(crate::VirtualTable {
@@ -1494,7 +1525,7 @@ pub(super) fn function_scan_table(
         op: Operation::Scan(Scan::VirtualTable {
             idx_num: 0,
             idx_str: None,
-            constraints: args,
+            constraints: scan_args,
         }),
         unmatched_right_rows_plan: None,
         table,
@@ -1511,6 +1542,52 @@ pub(super) fn function_scan_table(
         row_filter: None,
         permissions: None,
     })
+}
+
+impl BoundFunctionCall {
+    /// Whether the function returns a set. A function that returns one value is a one-row scan.
+    fn returns_set(&self) -> bool {
+        match self.chosen.kind {
+            crate::dialect::CallKind::SetReturning => true,
+            crate::dialect::CallKind::Scalar => false,
+            crate::dialect::CallKind::Aggregate | crate::dialect::CallKind::Window => {
+                unreachable!("a call with no OVER in FROM is not an aggregate: binding refused it")
+            }
+        }
+    }
+
+    /// Makes `call` a finished [ast::Typed::Func] node.
+    fn type_call(&mut self, resolver: &Resolver, tables: Option<&TableReferences>) -> Result<()> {
+        if self.returns_set() {
+            let Expr::FunctionCall { args, .. } = std::mem::take(&mut self.call) else {
+                unreachable!("the typer keeps the node of a call that returns a set");
+            };
+            let crate::dialect::CallTarget::Function(function) = self.chosen.target else {
+                unreachable!("the typer resolves a call that returns a set to a function");
+            };
+            // Build a call node so that the typer sets its collations like for any call.
+            self.call = Expr::Typed(Box::new(ast::Typed::Func {
+                function,
+                args: args.into_iter().map(|argument| *argument).collect(),
+                result: self.chosen.result.ty,
+                collation: ast::CollationId::NONE,
+                input_collation: ast::CollationId::NONE,
+                format: ast::CoercionForm::ExplicitCall,
+            }));
+        } else if !matches!(&self.call, Expr::Typed(typed) if matches!(**typed, ast::Typed::Func { .. }))
+        {
+            // FIXME(pg-range-function): PostgreSQL runs a function-style cast such as
+            // `int4('5')` in FROM as a one-row scan. Our scan runs only functions.
+            return Err(crate::LimboError::NotSupported(
+                "a cast in FROM is not supported".to_string(),
+            ));
+        }
+        resolver.typing.typer().finish_expr(
+            &mut self.call,
+            crate::dialect::ExprClauseKind::FromFunction,
+            tables,
+        )
+    }
 }
 
 /// Plans a parenthesized group with one source as that source.

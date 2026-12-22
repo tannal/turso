@@ -1491,10 +1491,22 @@ impl T {
                 }));
             }
             typer.finish_expr(&mut call, ExprClauseKind::FromFunction, &CX)?;
-            let (table, columns) =
-                typer.function_columns(&call, &name, alias, columns.as_ref(), &CX)?;
+            let columns = columns.unwrap_or_default();
+            let item = turso_core::dialect::FunctionItemCall {
+                call: &call,
+                name: &name,
+                definitions: &columns.definitions,
+            };
+            let (table, columns) = typer.function_columns(
+                &[item],
+                alias,
+                columns.ordinality,
+                &columns.aliases,
+                &CX,
+            )?;
             let columns: Vec<String> = columns
                 .into_iter()
+                .flatten()
                 .map(|(name, ty)| format!("{name} {}", render_value_type(ty)))
                 .collect();
             Ok(format!("{table}: {}", columns.join(",")))

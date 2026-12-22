@@ -1440,6 +1440,40 @@ impl WriteSql for SelectTable {
                 }
                 Ok(())
             }
+            Self::RowsFrom(rows_from) => {
+                s.keyword("ROWS")?;
+                s.keyword("FROM")?;
+                s.punct("(")?;
+                for (i, call) in rows_from.calls.iter().enumerate() {
+                    if i > 0 {
+                        s.punct(",")?;
+                    }
+                    call.name.write_sql(s, context)?;
+                    s.punct("(")?;
+                    comma(&call.args, s, context)?;
+                    s.punct(")")?;
+                    if !call.definitions.is_empty() {
+                        s.keyword("AS")?;
+                        s.punct("(")?;
+                        comma(&call.definitions, s, context)?;
+                        s.punct(")")?;
+                    }
+                }
+                s.punct(")")?;
+                if rows_from.ordinality {
+                    s.keyword("WITH")?;
+                    s.keyword("ORDINALITY")?;
+                }
+                if let Some(alias) = &rows_from.alias {
+                    alias.write_sql(s, context)?;
+                }
+                if !rows_from.aliases.is_empty() {
+                    s.punct("(")?;
+                    comma(&rows_from.aliases, s, context)?;
+                    s.punct(")")?;
+                }
+                Ok(())
+            }
         }
     }
 }

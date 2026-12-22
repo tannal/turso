@@ -775,15 +775,19 @@ impl StatementTypingState {
     /// Calls [StatementTyper::function_columns] for a call in FROM.
     pub(super) fn function_columns(
         &self,
-        call: &Expr,
-        name: &str,
+        calls: &[crate::dialect::FunctionItemCall<'_>],
         alias: Option<&str>,
-        columns: Option<&ast::TableCallColumns>,
+        ordinality: bool,
+        aliases: &[ast::Name],
         tables: Option<&TableReferences>,
-    ) -> Result<(String, Vec<(String, ast::ValueType)>)> {
-        self.typer
-            .borrow()
-            .function_columns(call, name, alias, columns, &self.bound_names(tables))
+    ) -> Result<(String, Vec<crate::dialect::CallColumns>)> {
+        self.typer.borrow().function_columns(
+            calls,
+            alias,
+            ordinality,
+            aliases,
+            &self.bound_names(tables),
+        )
     }
 
     /// Calls [Self::value_type] for a schema expression of `self_table`, whose own columns are bound

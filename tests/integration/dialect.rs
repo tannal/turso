@@ -4298,19 +4298,25 @@ mod typing {
         // column: `FROM series(2) AS s`.
         fn function_columns(
             &self,
-            call: &Expr,
-            name: &str,
+            calls: &[FunctionItemCall<'_>],
             alias: Option<&str>,
-            columns: Option<&turso_core::ast::TableCallColumns>,
+            ordinality: bool,
+            aliases: &[turso_core::ast::Name],
             context: &dyn ColumnTypes,
-        ) -> Result<(String, Vec<(String, ValueType)>)> {
-            if columns.is_some() {
+        ) -> Result<(String, Vec<CallColumns>)> {
+            let [call] = calls else {
+                unreachable!("the test dialect's parser writes no ROWS FROM");
+            };
+            if ordinality || !aliases.is_empty() || !call.definitions.is_empty() {
                 return Err(LimboError::NotSupported(
                     "the test dialect has no column list for a function in FROM".to_string(),
                 ));
             }
-            let name = alias.unwrap_or(name).to_string();
-            Ok((name.clone(), vec![(name, self.value_type(call, context))]))
+            let name = alias.unwrap_or(call.name).to_string();
+            Ok((
+                name.clone(),
+                vec![vec![(name, self.value_type(call.call, context))]],
+            ))
         }
 
         fn value_type(&self, expr: &Expr, context: &dyn ColumnTypes) -> ValueType {

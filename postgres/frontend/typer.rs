@@ -695,13 +695,14 @@ impl StatementTyper for PgStatementTyper {
 
     fn function_columns(
         &self,
-        call: &ast::Expr,
-        name: &str,
+        calls: &[turso_core::dialect::FunctionItemCall<'_>],
         alias: Option<&str>,
-        columns: Option<&ast::TableCallColumns>,
+        ordinality: bool,
+        aliases: &[ast::Name],
         context: &dyn ast::ColumnTypes,
-    ) -> Result<(String, Vec<(String, ast::ValueType)>)> {
-        self.0.function_columns(call, name, alias, columns, context)
+    ) -> Result<(String, Vec<turso_core::dialect::CallColumns>)> {
+        self.0
+            .function_columns(calls, alias, ordinality, aliases, context)
     }
 
     fn value_type(&self, expr: &ast::Expr, context: &dyn ast::ColumnTypes) -> ast::ValueType {

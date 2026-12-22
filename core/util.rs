@@ -2386,6 +2386,15 @@ fn visit_select_table<V: AstVisitor>(
             }
             Ok(())
         }
+        ast::SelectTable::RowsFrom(rows_from) => {
+            for call in &rows_from.calls {
+                visitor.table_function(&call.name)?;
+                for arg in &call.args {
+                    visit_expr_with_subqueries(arg, visitor)?;
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -2592,6 +2601,11 @@ where
         ast::SelectTable::Table(..) => {}
         ast::SelectTable::TableCall(_, args, _, _) => {
             for arg in args {
+                rewrite_expression_tree(arg, rewrite_expr)?;
+            }
+        }
+        ast::SelectTable::RowsFrom(rows_from) => {
+            for arg in rows_from.calls.iter_mut().flat_map(|call| &mut call.args) {
                 rewrite_expression_tree(arg, rewrite_expr)?;
             }
         }

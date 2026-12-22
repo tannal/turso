@@ -50,10 +50,11 @@ pub use funcs::{
 };
 pub use refusal::Refusal;
 pub use typer::{
-    AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallTarget, DeclaredType,
-    DialectTyper, DomainCheck, DomainConstraints, ExprClauseKind, FunctionProperties,
-    FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch, OperatorFamily,
-    ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy, UnifyKind,
+    AssignKind, AssignTarget, BinaryExprSide, CallColumns, CallKind, CallResolution, CallTarget,
+    DeclaredType, DialectTyper, DomainCheck, DomainConstraints, ExprClauseKind, FunctionItemCall,
+    FunctionProperties, FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch,
+    OperatorFamily, ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy,
+    UnifyKind,
 };
 
 use crate::ast::{self, Cmd, CreateTableBody, Privilege, QualifiedName, Stmt};
