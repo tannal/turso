@@ -89,8 +89,9 @@ pub trait DialectChecks {
     /// - `clauses`: the names of the clauses that name an unknown column, in the order of
     ///   the query.
     /// - `column`: binds the expression of `clauses[i]` in the query's scope and says whose
-    ///   column it names. It returns the error of the bind when the expression names a
-    ///   hidden rowid or no declared column.
+    ///   column it names. It returns the error of the bind when the expression names no
+    ///   column. A dialect with [super::Dialect::row_id_names] must not call it: it counts the
+    ///   row id as a column.
     fn check_row_count_column(
         &self,
         clauses: &[&str],

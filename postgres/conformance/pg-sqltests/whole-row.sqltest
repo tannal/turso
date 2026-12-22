@@ -505,6 +505,30 @@ expect {
     3|(7)
 }
 
+@setup t_and_u
+@compat-gap "syntax:whole-row"
+test row-of-the-enclosing-query-in-limit {
+    SELECT a, (SELECT d FROM u WHERE d LIMIT length(t::text)) FROM t ORDER BY a;
+}
+expect {
+    1|t
+    2|t
+    3|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a column of an enclosing query in LIMIT is not supported
+}
+
+@setup t_and_u
+test row-of-the-query-in-its-own-limit {
+    SELECT a FROM t LIMIT length(t::text);
+}
+@sqlstate 42P10
+expect error {
+    argument of LIMIT must not contain variables
+}
+
 @compat-gap "syntax:whole-row"
 test row-of-a-catalog {
     SELECT row_to_json(c) IS NOT NULL FROM pg_class c WHERE relname = 'pg_class';
