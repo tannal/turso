@@ -578,3 +578,39 @@ test window-range-offset-with-two-different-order-by-keys {
 expect error {
     RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column
 }
+
+# PostgreSQL checks a RANGE offset with the first row whose key is not NULL.
+@setup rows
+test window-negative-range-start-over-one-row {
+    SELECT sum(a) OVER (ORDER BY a RANGE -1 PRECEDING) FROM fr WHERE a = 1;
+}
+@sqlstate 22013
+expect error {
+    invalid preceding or following size in window function
+}
+
+@setup rows
+test window-negative-range-end-over-one-row {
+    SELECT sum(a) OVER (ORDER BY a RANGE BETWEEN UNBOUNDED PRECEDING AND -1 FOLLOWING) FROM fr WHERE a = 1;
+}
+@sqlstate 22013
+expect error {
+    invalid preceding or following size in window function
+}
+
+@setup rows
+test window-negative-range-offset-over-a-null-and-one-row {
+    SELECT first_value(a) OVER (ORDER BY d NULLS FIRST RANGE '-1 day' PRECEDING) FROM fr WHERE a = 1 OR a IS NULL;
+}
+@sqlstate 22013
+expect error {
+    invalid preceding or following size in window function
+}
+
+@setup rows
+test window-negative-range-offset-over-null-keys {
+    SELECT count(*) OVER (ORDER BY a RANGE -1 PRECEDING) FROM fr WHERE a IS NULL;
+}
+expect {
+    1
+}

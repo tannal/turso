@@ -1040,6 +1040,9 @@ pub struct WindowRegisters {
     /// once before the first row ([FrameOffsetEvaluation::ByDialect]). Each partition start
     /// copies them to `start_offset_reg` and `end_offset_reg`, which the countdowns change.
     computed_offsets: Option<usize>,
+    /// A flag for a RANGE frame whose offsets are in `computed_offsets`: 1 when
+    /// [emit_check_range_offsets] tested them.
+    range_offsets_checked: Option<usize>,
     /// The first and last buffer rowid of the frame as it stands right now.
     /// Only used when the window has an EXCLUDE clause. EXCLUDE means we
     /// cannot keep a running total as rows come and go, because which rows
@@ -1433,6 +1436,13 @@ impl EmitWindow {
         let minmax =
             allocate_window_minmax(program, window, &plan.table_references, &t_ctx.resolver)?;
         let computed_offsets = emit_computed_frame_offsets(program, plan, &t_ctx.resolver)?;
+        let range_offsets_checked = (computed_offsets.is_some()
+            && window.frame.mode == crate::ast::FrameMode::Range)
+            .then(|| {
+                let flag = program.alloc_register();
+                program.emit_int(0, flag);
+                flag
+            });
 
         // Window function processing is similar to aggregation processing in how results are mapped
         // to registers. Each function expression is stored in `expr_to_reg_cache` along with its
@@ -1526,6 +1536,7 @@ impl EmitWindow {
                     _ => None,
                 },
                 computed_offsets,
+                range_offsets_checked,
                 frame_start_rowid,
                 frame_end_rowid,
                 row_output_return: program.alloc_register(),
@@ -1606,6 +1617,7 @@ impl EmitWindow {
         let minmax = meta.minmax.clone();
 
         emit_load_order_by_columns(program, window, &registers);
+        emit_check_range_offsets(program, plan, &registers, &t_ctx.resolver)?;
         emit_flush_buffer_if_new_partition(
             program,
             &labels,
@@ -2111,6 +2123,63 @@ fn emit_computed_frame_offsets(
         )?;
     }
     Ok(Some(registers))
+}
+
+/// Tests the first row whose ORDER BY value is not NULL against each RANGE bound with an offset,
+/// with the row itself as the current row. The result does not matter. The dialect reports a
+/// wrong offset: `RANGE -1 PRECEDING` fails in PostgreSQL also when the partition has one row.
+fn emit_check_range_offsets(
+    program: &mut ProgramBuilder,
+    plan: &SelectPlan,
+    registers: &WindowRegisters,
+    resolver: &Resolver,
+) -> Result<()> {
+    let Some(checked) = registers.range_offsets_checked else {
+        return Ok(());
+    };
+    let offsets = registers
+        .computed_offsets
+        .expect("only computed offsets have this flag");
+    let key = registers
+        .new_order_by_columns_start
+        .expect("a RANGE offset has an ORDER BY key");
+    let label_done = program.allocate_label();
+    program.emit_insn(Insn::If {
+        reg: checked,
+        target_pc: label_done,
+        jump_if_null: false,
+    });
+    program.emit_insn(Insn::IsNull {
+        reg: key,
+        target_pc: label_done,
+    });
+    program.emit_int(1, checked);
+    let frame = &plan.window.as_ref().expect("missing window").frame;
+    for (i, (frame_bound, bound)) in [
+        (&frame.start, FrameBoundPosition::Start),
+        (&frame.end, FrameBoundPosition::End),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if !matches!(
+            frame_bound,
+            FrameBound::Preceding(_) | FrameBound::Following(_)
+        ) {
+            continue;
+        }
+        let arguments = program.alloc_registers(3);
+        for (argument, src_reg) in [key, key, offsets + i].into_iter().enumerate() {
+            program.emit_insn(Insn::Copy {
+                src_reg,
+                dst_reg: arguments + argument,
+                extra_amount: 0,
+            });
+        }
+        emit_dialect_range_test(program, plan, bound, arguments, resolver)?;
+    }
+    program.preassign_label_to_next_insn(label_done);
+    Ok(())
 }
 
 /// Compare the ORDER BY values at `reg_new` against the remembered ones at
@@ -2775,15 +2844,6 @@ fn emit_window_range_test(
             (FrameBoundPosition::End, RangeCmp::Ge) => (csr2, csr1, true),
             _ => unreachable!("the window emitter has no such RANGE test"),
         };
-        let frame_bound = match bound {
-            FrameBoundPosition::Start => &window.frame.start,
-            FrameBoundPosition::End => &window.frame.end,
-        };
-        let (preceding, offset) = match frame_bound {
-            FrameBound::Preceding(offset) => (true, offset),
-            FrameBound::Following(offset) => (false, offset),
-            _ => unreachable!("a RANGE test is for a bound with an offset"),
-        };
         let arguments = program.alloc_registers(3);
         for (i, cursor_id) in [row, current].into_iter().enumerate() {
             program.emit_insn(Insn::Column {
@@ -2798,18 +2858,7 @@ fn emit_window_range_test(
             dst_reg: arguments + 2,
             extra_amount: 0,
         });
-        let reg = program.alloc_register();
-        crate::translate::expr::translate_range_bound(
-            program,
-            Some(&plan.table_references),
-            bound,
-            preceding,
-            (order_expr, *sort_order, *nulls_order),
-            offset,
-            arguments,
-            reg,
-            resolver,
-        )?;
+        let reg = emit_dialect_range_test(program, plan, bound, arguments, resolver)?;
         program.emit_insn(if jumps_when {
             Insn::If {
                 reg,
@@ -2951,6 +3000,44 @@ fn emit_window_range_test(
     );
     program.preassign_label_to_next_insn(label_done);
     Ok(())
+}
+
+/// Emits the dialect's test of a row against the RANGE bound `bound`, and returns the register of
+/// the result. The three registers from `arguments` hold the row's ORDER BY value, the current
+/// row's ORDER BY value and the offset.
+fn emit_dialect_range_test(
+    program: &mut ProgramBuilder,
+    plan: &SelectPlan,
+    bound: FrameBoundPosition,
+    arguments: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let window = plan.window.as_ref().expect("missing window");
+    let [(key, order, nulls)] = window.order_by.as_slice() else {
+        unreachable!("RANGE offsets require exactly one ORDER BY expression");
+    };
+    let frame_bound = match bound {
+        FrameBoundPosition::Start => &window.frame.start,
+        FrameBoundPosition::End => &window.frame.end,
+    };
+    let (preceding, offset) = match frame_bound {
+        FrameBound::Preceding(offset) => (true, offset),
+        FrameBound::Following(offset) => (false, offset),
+        _ => unreachable!("a RANGE test is for a bound with an offset"),
+    };
+    let reg = program.alloc_register();
+    crate::translate::expr::translate_range_bound(
+        program,
+        Some(&plan.table_references),
+        bound,
+        preceding,
+        (key, *order, *nulls),
+        offset,
+        arguments,
+        reg,
+        resolver,
+    )?;
+    Ok(reg)
 }
 
 /// Emit one of the three operations that move the frame forward — add a
