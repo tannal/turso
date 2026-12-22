@@ -336,3 +336,57 @@ test rows-from-refuses-a-window-function {
 expect error {
     window function row_number requires an OVER clause
 }
+
+# PostgreSQL refuses to join on a name that one side has twice.
+test join-using-a-name-that-the-right-function-has-twice {
+    SELECT * FROM generate_series(1, 2) y(a) JOIN unnest(ARRAY[5, 1], ARRAY[1, 2]) x(a, a) USING (a);
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in right table
+}
+
+test join-using-a-name-that-the-left-function-has-twice {
+    SELECT * FROM unnest(ARRAY[5, 1], ARRAY[1, 2]) x(a, a) JOIN generate_series(1, 2) y(a) USING (a);
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in left table
+}
+
+test natural-join-on-a-name-that-the-right-function-has-twice {
+    SELECT * FROM generate_series(1, 2) y(a) NATURAL JOIN unnest(ARRAY[5, 1], ARRAY[1, 2]) x(a, a);
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in right table
+}
+
+test natural-join-on-a-name-that-the-left-function-has-twice {
+    SELECT * FROM unnest(ARRAY[5, 1], ARRAY[1, 2]) x(a, a) NATURAL JOIN generate_series(1, 2) y(a);
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in left table
+}
+
+test join-using-the-name-of-both-columns-of-unnest {
+    SELECT * FROM generate_series(1, 2) y(unnest) LEFT JOIN unnest(ARRAY[5, 1], ARRAY[1, 2]) USING (unnest);
+}
+@sqlstate 42702
+expect error {
+    common column name "unnest" appears more than once in right table
+}
+
+test join-using-one-column-of-a-function-with-several-columns {
+    SELECT * FROM unnest(ARRAY[5, 1], ARRAY[1, 2]) x(a, b) JOIN generate_series(1, 2) y(b) USING (b) ORDER BY 1;
+    SELECT * FROM generate_series(1, 2) y(b) NATURAL JOIN unnest(ARRAY[5, 1], ARRAY[1, 2]) x(a, a) ORDER BY 1, 2;
+}
+expect {
+    1|5
+    2|1
+    1|1|2
+    1|5|1
+    2|1|2
+    2|5|1
+}
