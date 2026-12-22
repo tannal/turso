@@ -197,9 +197,9 @@ fn lastval(conn: &Connection, _args: &[Register]) -> Result<Value> {
     let schema = conn.current_schema();
     let classes = class_catalog(&schema).expect("a database of the frontend has its relations");
     // Another session can drop the sequence after the nextval.
-    // FIXME(pg-sequence-functions): PostgreSQL remembers the sequence by oid. If another
-    // session drops `s` and creates a new `s`, PostgreSQL fails with 55000. Core remembers
-    // the name, so lastval() returns the old value here. Keeping the oid would fix this.
+    // FIXME(pg-sequence-functions): PostgreSQL keeps the value with the oid of the sequence. Core
+    // keeps it with the name, so after another session drops `s` and creates a new `s`,
+    // lastval() returns the old value, where PostgreSQL fails with 55000.
     if !classes
         .get_by_relname(namespace, name)
         .is_some_and(|class| class.relkind == RelationKind::Sequence)

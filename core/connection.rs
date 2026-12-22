@@ -4251,12 +4251,10 @@ impl Connection {
             .copied()
     }
 
-    /// Drop this connection's currval entry for a sequence. Called on DROP
-    /// SEQUENCE (and implicit drops via DROP TABLE on AUTOINCREMENT) so that
-    /// a subsequent `CREATE SEQUENCE <same-name>` does not silently inherit
-    /// the stale per-session currval from the prior sequence — `currval()`
-    /// on the fresh sequence must error with "not yet defined in this
-    /// session" until a nextval/setval establishes it.
+    /// Drops this connection's currval and lastval of the sequence named `name`. Called when
+    /// CREATE SEQUENCE (or CREATE TABLE with AUTOINCREMENT) makes a new sequence, so that
+    /// currval() of the new sequence fails until its first nextval or setval, also when an
+    /// older sequence had the same name.
     pub(crate) fn clear_sequence_currval(&self, database_id: usize, name: &str) {
         let key = (
             database_id,
@@ -4264,8 +4262,6 @@ impl Connection {
         );
         if let Some(currvals) = self.sequence_currvals.write().as_deref_mut() {
             currvals.values.remove(&key);
-            // After `DROP SEQUENCE s`, lastval() fails until the next nextval, even if a
-            // new sequence `s` is created.
             if currvals.last_nextval.as_ref() == Some(&key) {
                 currvals.last_nextval = None;
             }
@@ -4297,8 +4293,9 @@ impl Connection {
     }
 
     /// Returns the database id, normalized name and currval of the sequence of this
-    /// connection's last nextval, for lastval(). None when there was no nextval or the
-    /// sequence was dropped since.
+    /// connection's last nextval, for lastval(). None when there was no nextval, or when this
+    /// connection made a new sequence with the same name since. The caller checks that the
+    /// sequence still exists.
     pub fn last_used_sequence_value(&self) -> Option<(usize, String, i64)> {
         let currvals = self.sequence_currvals.read();
         let currvals = currvals.as_deref()?;

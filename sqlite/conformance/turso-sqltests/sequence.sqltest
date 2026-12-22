@@ -673,3 +673,30 @@ expect {
     2|2
     3|2
 }
+
+# --- currval after a rollback ---
+
+test currval-after-a-rolled-back-create-of-the-same-name {
+    BEGIN;
+    CREATE SEQUENCE rb_create START 5;
+    SELECT nextval('rb_create');
+    ROLLBACK;
+    CREATE SEQUENCE rb_create;
+    SELECT currval('rb_create');
+}
+expect error {
+    not yet defined in this session
+}
+
+test currval-after-a-rolled-back-drop {
+    CREATE SEQUENCE rb_drop START 5;
+    SELECT nextval('rb_drop');
+    BEGIN;
+    DROP SEQUENCE rb_drop;
+    ROLLBACK;
+    SELECT currval('rb_drop');
+}
+expect {
+    5
+    5
+}

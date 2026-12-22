@@ -204,6 +204,82 @@ expect error {
     lastval is not yet defined in this session
 }
 
+# A new sequence with the name of an older one has no value in this session.
+test lastval-after-a-rolled-back-create-of-the-same-name {
+    BEGIN;
+    CREATE SEQUENCE sf_lv_r START 5;
+    SELECT nextval('sf_lv_r');
+    ROLLBACK;
+    CREATE SEQUENCE sf_lv_r;
+    SELECT lastval();
+}
+@sqlstate 55000
+expect error {
+    lastval is not yet defined in this session
+}
+
+test currval-after-a-rolled-back-create-of-the-same-name {
+    BEGIN;
+    CREATE SEQUENCE sf_lv_r START 5;
+    SELECT nextval('sf_lv_r');
+    ROLLBACK;
+    CREATE SEQUENCE sf_lv_r;
+    SELECT currval('sf_lv_r');
+}
+@sqlstate 55000
+expect error {
+    currval of sequence "sf_lv_r" is not yet defined in this session
+}
+
+test currval-and-lastval-after-a-rolled-back-drop {
+    CREATE SEQUENCE sf_lv_s START 5;
+    SELECT nextval('sf_lv_s');
+    BEGIN;
+    DROP SEQUENCE sf_lv_s;
+    ROLLBACK;
+    SELECT currval('sf_lv_s'), lastval();
+}
+expect {
+    5
+    5|5
+}
+
+# setval gives the new sequence a currval. lastval stays undefined.
+test lastval-after-drop-create-and-setval {
+    CREATE SEQUENCE sf_lv_t;
+    SELECT nextval('sf_lv_t');
+    DROP SEQUENCE sf_lv_t;
+    CREATE SEQUENCE sf_lv_t;
+    SELECT setval('sf_lv_t', 9);
+    SELECT lastval();
+}
+@sqlstate 55000
+expect error {
+    lastval is not yet defined in this session
+}
+
+# FIXME(pg-sequence-functions): PostgreSQL keeps the value with the oid of the sequence, so it
+# has the value of the old sequence again. Core keeps it with the name, and CREATE SEQUENCE
+# removes it.
+@compat-gap "function:currval"
+test currval-after-a-rolled-back-drop-and-create {
+    CREATE SEQUENCE sf_lv_u START 5;
+    SELECT nextval('sf_lv_u');
+    BEGIN;
+    DROP SEQUENCE sf_lv_u;
+    CREATE SEQUENCE sf_lv_u;
+    ROLLBACK;
+    SELECT currval('sf_lv_u');
+}
+expect {
+    5
+    5
+}
+@sqlstate 55000
+expect @tursopg error {
+    currval of sequence "sf_lv_u" is not yet defined in this session
+}
+
 test lastval-needs-select-or-usage-on-the-sequence {
     CREATE SEQUENCE sf_lv_f;
     CREATE ROLE sf_lv_update;

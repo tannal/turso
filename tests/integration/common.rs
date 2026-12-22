@@ -1393,6 +1393,7 @@ mod tests {
         assert_eq!(other.last_used_sequence_value(), None);
 
         conn.execute("DROP SEQUENCE lu_b")?;
+        conn.execute("CREATE SEQUENCE lu_b")?;
         assert_eq!(conn.last_used_sequence_value(), None);
         Ok(())
     }
