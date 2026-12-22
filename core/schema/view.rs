@@ -37,6 +37,11 @@ pub struct ViewColumn {
     pub table_index: usize,
     /// The actual column definition
     pub column: Column,
+    /// Whether the column has the name of the column that it reads, so that
+    /// RENAME COLUMN of that column renames it too. An alias or a column
+    /// list gives the column its own name, as `x` in `SELECT a AS x FROM t`,
+    /// also when that name is the same, as in `SELECT a AS a FROM t`.
+    pub(super) named_by_source: bool,
 }
 
 impl ViewColumn {
@@ -46,6 +51,7 @@ impl ViewColumn {
         ViewColumn {
             table_index: usize::MAX,
             column: Column::new_default_text("*".to_string(), "TEXT".to_string(), None),
+            named_by_source: false,
         }
     }
 }
@@ -79,12 +85,14 @@ impl ViewColumnSchema {
             .collect()
     }
 
-    /// Name the view's columns from the column list of `CREATE VIEW v(x, y)`.
+    /// Name the view's columns from the column list of `CREATE VIEW v(x, y)`,
+    /// or of a CTE `c(x, y)`.
     pub(crate) fn rename_columns(&mut self, names: &[ast::IndexedColumn]) {
         for (view_column, name) in self.columns.iter_mut().zip(names) {
             // as_str: Display would render the quoted form, embedding literal
             // quote characters in the name
             view_column.column.name = name.col_name.as_str().to_string();
+            view_column.named_by_source = false;
         }
     }
 }
@@ -181,6 +189,7 @@ fn view_source_from_select_table(
                 .map(|column| ViewColumn {
                     table_index,
                     column,
+                    named_by_source: true,
                 })
                 .collect();
             Ok(ViewSource {
@@ -254,6 +263,7 @@ fn view_source_from_select_table(
                         .map(|column| ViewColumn {
                             table_index,
                             column,
+                            named_by_source: true,
                         })
                         .collect()
                 })
@@ -288,6 +298,7 @@ fn view_source_namespace(
 fn view_output_column(source: &ViewColumn) -> ViewColumn {
     ViewColumn {
         table_index: source.table_index,
+        named_by_source: source.named_by_source,
         column: Column::new(
             source.column.name.clone(),
             source.column.ty_str.clone(),
@@ -501,6 +512,7 @@ fn resolve_view_column(sources: &[ViewSource], column_name: &str) -> Option<View
 fn view_merged_column(first_column: &ViewColumn) -> ViewColumn {
     ViewColumn {
         table_index: first_column.table_index,
+        named_by_source: first_column.named_by_source,
         column: Column::new(
             first_column.column.name.clone(),
             String::new(),
@@ -542,13 +554,19 @@ fn extract_view_columns_inner(
     for result_column in select_columns {
         match result_column {
             ast::ResultColumn::Expr(expr, alias) => {
-                let name = alias
+                let alias = alias
                     .as_ref()
                     .filter(|alias| !matches!(alias, ast::As::ImplicitColumnName(_)))
-                    .map(|alias| alias.name().as_str().to_string())
+                    .map(|alias| alias.name().as_str().to_string());
+                let named_by_alias = alias.is_some();
+                let name = alias
                     .or_else(|| view_column_reference_name(schema.ident_rules(), expr, &sources))
                     .unwrap_or_else(|| expr.to_string());
-                columns.push(view_result_column(expr, &sources, name));
+                let mut column = view_result_column(expr, &sources, name);
+                if named_by_alias {
+                    column.named_by_source = false;
+                }
+                columns.push(column);
             }
             ast::ResultColumn::Star => {
                 let mut expanded = expand_view_star(&sources);
@@ -597,9 +615,7 @@ pub(crate) fn extract_cte_columns(
     let mut ctes = outer_ctes.clone();
     for cte in with.iter().flat_map(|with| &with.ctes) {
         let mut derived = extract_view_columns_inner(namespace, &cte.select, schema, &ctes)?;
-        for (column, explicit_name) in derived.columns.iter_mut().zip(&cte.columns) {
-            column.column.name = explicit_name.col_name.as_str().to_string();
-        }
+        derived.rename_columns(&cte.columns);
         ctes.insert(
             normalize_ident(schema.ident_rules(), cte.tbl_name.as_str()),
             derived,
@@ -663,6 +679,7 @@ fn view_result_column(expr: &ast::Expr, sources: &[ViewSource], name: String) ->
     let (ty, _) = type_from_name(ty_str);
     ViewColumn {
         table_index: usize::MAX,
+        named_by_source: false,
         column: Column::new(
             name,
             ty_str.to_string(),

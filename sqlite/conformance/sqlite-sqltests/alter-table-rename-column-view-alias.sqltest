@@ -1,0 +1,63 @@
+@database :memory:
+
+# RENAME COLUMN changes a view that reads another view when a column of the
+# other view takes its name from the renamed column. A column of a view that
+# an alias or a column list names keeps its name, also when the name is the
+# name of the renamed column. So the view that reads it stays the same, as in
+# SQLite.
+
+test rename-column-keeps-view-column-named-by-an-alias {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS SELECT a AS a FROM t;
+    CREATE VIEW w AS SELECT a FROM v;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name = 'w';
+    SELECT * FROM w;
+}
+expect {
+    CREATE VIEW w AS SELECT a FROM v
+    1
+}
+
+test rename-column-keeps-view-column-of-a-subquery-alias {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS SELECT * FROM (SELECT b AS a FROM t) x, t;
+    CREATE VIEW w AS SELECT a FROM v;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name = 'w';
+    SELECT * FROM w;
+}
+expect {
+    CREATE VIEW w AS SELECT a FROM v
+    2
+}
+
+test rename-column-keeps-qualified-view-column-of-a-subquery-alias {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS SELECT x.a FROM (SELECT b AS a FROM t) x;
+    CREATE VIEW w AS SELECT a FROM v;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name = 'w';
+    SELECT * FROM w;
+}
+expect {
+    CREATE VIEW w AS SELECT a FROM v
+    2
+}
+
+test rename-column-keeps-view-column-named-by-a-cte-column-list {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS WITH c(a, b) AS (SELECT b, a FROM t) SELECT * FROM c;
+    CREATE VIEW w AS SELECT a FROM v;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name = 'w';
+    SELECT * FROM w;
+}
+expect {
+    CREATE VIEW w AS SELECT a FROM v
+    2
+}

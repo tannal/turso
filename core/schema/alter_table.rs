@@ -580,7 +580,9 @@ mod rename_column_view {
             let mut view_columns = extract_view_columns(self.namespace, select, self.schema)?;
             if apply_rename {
                 for view_column in &mut view_columns.columns {
-                    if view_column.table_index == usize::MAX {
+                    // A column that an alias or a column list names keeps
+                    // its name, as `a` of `SELECT b AS a FROM t`.
+                    if view_column.table_index == usize::MAX || !view_column.named_by_source {
                         continue;
                     }
                     let table = &view_columns.tables[view_column.table_index];
