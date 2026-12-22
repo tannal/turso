@@ -7428,36 +7428,30 @@ fn last_access_mode_option(options: &[pg_query::protobuf::Node]) -> Option<bool>
         .next_back()
 }
 
-/// The byte offset of the table name in a CREATE TABLE statement that names
-/// its table without a schema. None for temporary tables and for other
-/// statements.
-pub fn unqualified_create_table_name_location(parse_result: &ParseResult) -> Option<usize> {
-    use pg_query::NodeRef;
-
-    let nodes = parse_result.protobuf.nodes();
-    let NodeRef::CreateStmt(create) = &nodes.first()?.0 else {
-        return None;
-    };
-    let relation = create.relation.as_ref()?;
-    if !relation.schemaname.is_empty() || relation.relpersistence == "t" {
-        return None;
-    }
-    Some(relation.location as usize)
+/// Where a statement creates a table or sequence.
+pub struct CreatedRelation<'a> {
+    /// The schema that the statement names.
+    pub schema: Option<&'a str>,
+    /// The byte offset of the name, or of its schema.
+    pub location: usize,
 }
 
-/// The name of the table or sequence that a CREATE TABLE, CREATE TABLE AS or CREATE SEQUENCE
-/// statement creates, when the statement writes it without a schema. None for a temporary one.
-pub fn relation_created_without_schema(parse_result: &ParseResult) -> Option<&str> {
+/// The table or sequence that a CREATE TABLE, CREATE TABLE AS, SELECT INTO or CREATE SEQUENCE
+/// statement creates. None for a temporary one and for other statements.
+pub fn created_relation(parse_result: &ParseResult) -> Option<CreatedRelation<'_>> {
     use pg_query::NodeRef;
 
     let relation = match parse_result.protobuf.nodes().first()?.0 {
         NodeRef::CreateStmt(create) => create.relation.as_ref()?,
         NodeRef::CreateTableAsStmt(create) => create.into.as_ref()?.rel.as_ref()?,
+        NodeRef::SelectStmt(select) => select.into_clause.as_ref()?.rel.as_ref()?,
         NodeRef::CreateSeqStmt(create) => create.sequence.as_ref()?,
         _ => return None,
     };
-    (relation.schemaname.is_empty() && relation.relpersistence != "t")
-        .then_some(relation.relname.as_str())
+    (relation.relpersistence != "t").then(|| CreatedRelation {
+        schema: (!relation.schemaname.is_empty()).then_some(relation.schemaname.as_str()),
+        location: relation.location as usize,
+    })
 }
 
 /// The name that the translation gives the table of a CREATE TABLE IF NOT

@@ -44,12 +44,12 @@ use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::foreign_key_tables;
 use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
 use turso_pg_parser::translator::{
-    create_table_if_not_exists_name, execution_takes_snapshot, frontend_stmt, is_drop_matview,
-    is_information_schema_view, is_tx_exit_stmt, lock_table_names, relation_created_without_schema,
-    set_transaction_access_mode, unnamed_index_name, unqualified_create_table_name_location,
-    FrontendStmt, NameUse, PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt,
-    PgDropSchemaStmt, PgGrantStmt, PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue,
-    PgShowStmt, PgTruncateStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
+    create_table_if_not_exists_name, created_relation, execution_takes_snapshot, frontend_stmt,
+    is_drop_matview, is_information_schema_view, is_tx_exit_stmt, lock_table_names,
+    set_transaction_access_mode, unnamed_index_name, CreatedRelation, FrontendStmt, NameUse,
+    PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt,
+    PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PgTruncateStmt,
+    PostgreSQLTranslator, SerialSequence, TranslateResult,
 };
 use turso_pg_parser::type_stmt::PgTypeStmt;
 use turso_pg_parser::ParseError;
@@ -456,6 +456,7 @@ fn prepare_statement_inner(
 ) -> Result<crate::Statement> {
     let TranslatedStatement {
         translated,
+        built_in_schema_refusal,
         command,
         sql,
         result_kind,
@@ -474,6 +475,9 @@ fn prepare_statement_inner(
             .conn
             .prepare_translated_cmd(translated.cmd, &sql)
             .map_err(|error| read_only_transaction_error(error, command))?;
+        if let Some(refusal) = built_in_schema_refusal {
+            return Err(refusal);
+        }
         return Ok(crate::Statement::new(stmt)
             .with_result_kind(result_kind)
             .with_tx_tracking(conn, tx, role)
@@ -503,6 +507,9 @@ fn prepare_statement_inner(
             .prepare_translated_cmd(cmd.clone(), &sql)
             .map_err(|error| read_only_transaction_error(error, command))?,
     };
+    if let Some(refusal) = built_in_schema_refusal {
+        return Err(refusal);
+    }
     Ok(crate::Statement::with_deferred(
         inner,
         DeferredExecution::new(
@@ -533,6 +540,10 @@ enum Translation<'a> {
 /// A PostgreSQL statement translated to the statements that run it.
 struct TranslatedStatement<'a> {
     translated: TranslateResult,
+    /// The error of a statement that creates a table or sequence in a built-in schema. As in
+    /// PostgreSQL it comes after the errors that the prepare finds, such as an unknown type or a
+    /// name that the schema already has.
+    built_in_schema_refusal: Option<LimboError>,
     /// The command of the statement, for its errors.
     command: CommandTag,
     /// The SQL text of the statement, rewritten when the frontend named
@@ -616,9 +627,8 @@ fn translate_parsed<'a>(
         )));
     }
 
-    reject_new_relation_in_catalog(&pg_conn.conn, &parse_result)?;
     let rewritten_sql = if let Some((location, schema)) =
-        create_table_schema_from_search_path(pg_conn, &parse_result)?
+        created_relation_schema_from_search_path(pg_conn, &parse_result)?
     {
         Some(turso_pg_parser::qualify_name_at(sql, location, &schema))
     } else {
@@ -784,13 +794,49 @@ fn translate_parsed<'a>(
         }
         _ => {}
     }
+    let built_in_schema_refusal = created_relation(&parse_result)
+        .and_then(|relation| new_relation_refusal(relation.schema?, &translated));
     Ok(Translation::Translated(Box::new(TranslatedStatement {
         translated,
+        built_in_schema_refusal,
         command: CommandTag::of(&parse_result),
         sql,
         result_kind,
         marks_query_start,
     })))
+}
+
+/// The error for a statement that creates a table or sequence in `schema`, or None when that is
+/// allowed. A serial column's sequence is made before its table, so the error names the sequence.
+/// Example: `CREATE TABLE pg_catalog.x (a int)` fails with 42501.
+fn new_relation_refusal(schema: &str, translated: &TranslateResult) -> Option<LimboError> {
+    let (ast::Stmt::CreateTable { tbl_name: name, .. }
+    | ast::Stmt::CreateSequence { seq_name: name, .. }) = translated
+        .prereqs
+        .first()
+        .unwrap_or_else(|| translated.cmd.stmt())
+    else {
+        unreachable!("the statement creates a table or sequence");
+    };
+    let name = name.name.as_str();
+    // IF NOT EXISTS skips a relation that the schema has.
+    if catalog::is_catalog_relation_name(name) {
+        return None;
+    }
+    match schema {
+        "pg_catalog" => Some(sqlstate_error(
+            ERRCODE_INSUFFICIENT_PRIVILEGE,
+            format!("permission denied to create \"pg_catalog.{name}\""),
+            Some("System catalog modifications are currently disallowed.".to_string()),
+        )),
+        // FIXME(pg-catalog): PostgreSQL lets a superuser create it. tursopg would store it with
+        // the engine's tables, where no statement finds it. A namespace of its own for
+        // information_schema replaces this refusal.
+        "information_schema" => Some(not_supported(format!(
+            "a table or sequence in the schema {schema}"
+        ))),
+        _ => None,
+    }
 }
 
 /// Turns core's read-only refusal of `command` into PostgreSQL's error.
@@ -2448,38 +2494,20 @@ fn information_schema_view_error(name: &str) -> LimboError {
     )
 }
 
-/// Refuses a statement that creates a table or sequence without naming a schema when pg_catalog
-/// is the first schema of the search path, as PostgreSQL does.
-// FIXME(pg-catalog): PostgreSQL also refuses `CREATE TABLE pg_catalog.x (a int)`. tursopg makes
-// the table.
-fn reject_new_relation_in_catalog(
-    conn: &Connection,
-    parse_result: &turso_pg_parser::ParseResult,
-) -> Result<()> {
-    let Some(name) = relation_created_without_schema(parse_result) else {
-        return Ok(());
-    };
-    if current_schema(conn).as_deref() != Some("pg_catalog") {
-        return Ok(());
-    }
-    Err(sqlstate_error(
-        ERRCODE_INSUFFICIENT_PRIVILEGE,
-        format!("permission denied to create \"pg_catalog.{name}\""),
-        None,
-    ))
-}
-
 // FIXME(pg-engine-errors): parses the missing schema from the error text. A typed
 // `Refusal::MissingNamespace { name }` replaces this.
-/// The schema that a CREATE TABLE statement naming its table without a
-/// schema creates the table in, with the byte offset of the table name: the
-/// first schema of `search_path` that exists, like PostgreSQL. None when the
-/// statement is not such a CREATE TABLE.
-fn create_table_schema_from_search_path(
+/// The schema that a statement creates its table or sequence in when it names no schema, with the
+/// byte offset of the name: the first schema of `search_path` that exists, like PostgreSQL. None
+/// for other statements.
+fn created_relation_schema_from_search_path(
     pg_conn: &Arc<PgConnectionInner>,
     parse_result: &turso_pg_parser::ParseResult,
 ) -> Result<Option<(usize, String)>> {
-    let Some(location) = unqualified_create_table_name_location(parse_result) else {
+    let Some(CreatedRelation {
+        schema: None,
+        location,
+    }) = created_relation(parse_result)
+    else {
         return Ok(None);
     };
     let schema = current_schema(&pg_conn.conn).ok_or_else(no_schema_to_create_in)?;
