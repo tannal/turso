@@ -4,9 +4,9 @@ use crate::error::sqlstate_error;
 use turso_core::dialect::{Refusal, SelfReference};
 use turso_core::LimboError;
 use turso_pg_catalog::errcodes::{
-    ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_GROUPING_ERROR,
-    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN,
-    ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
+    ERRCODE_AMBIGUOUS_ALIAS, ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_GROUPING_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_SYNTAX_ERROR,
+    ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
 };
 
 /// PostgreSQL's error for `refusal`.
@@ -100,6 +100,11 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
         Refusal::AmbiguousColumn { column, .. } => sqlstate_error(
             ERRCODE_AMBIGUOUS_COLUMN,
             format!("column reference \"{column}\" is ambiguous"),
+            None,
+        ),
+        Refusal::AmbiguousTable { table } => sqlstate_error(
+            ERRCODE_AMBIGUOUS_ALIAS,
+            format!("table reference \"{table}\" is ambiguous"),
             None,
         ),
         Refusal::MissingRelation { name } => sqlstate_error(

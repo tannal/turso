@@ -475,8 +475,34 @@ test row-of-a-name-that-two-tables-have {
     CREATE TABLE whole_row_other.t (a int);
     SELECT t FROM t, whole_row_other.t;
 }
+@sqlstate 42P09
 expect error {
     table reference "t" is ambiguous
+}
+
+@setup t_and_u
+test row-of-a-name-that-two-tables-of-the-enclosing-query-have {
+    CREATE SCHEMA whole_row_other;
+    CREATE TABLE whole_row_other.t (a int);
+    SELECT (SELECT t) FROM t, whole_row_other.t;
+}
+@sqlstate 42P09
+expect error {
+    table reference "t" is ambiguous
+}
+
+# The nearest query that has the name gives the row.
+@setup t_and_u
+test row-of-a-name-that-tables-of-two-enclosing-queries-have {
+    CREATE SCHEMA whole_row_other;
+    CREATE TABLE whole_row_other.t (a int);
+    INSERT INTO whole_row_other.t VALUES (7);
+    SELECT a, (SELECT (SELECT t) FROM whole_row_other.t) FROM t ORDER BY a;
+}
+expect {
+    1|(7)
+    2|(7)
+    3|(7)
 }
 
 @compat-gap "syntax:whole-row"

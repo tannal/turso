@@ -2773,7 +2773,7 @@ fn bind_id(
         let dialect = &resolver.catalog.dialect;
         if names_a_table(referenced_tables, &normalized_id, excluded) {
             dialect.checks().check_whole_row_reference(missing_column)?;
-            if let Some(row) = whole_row(&normalized_id, referenced_tables, excluded)? {
+            if let Some(row) = whole_row(&normalized_id, referenced_tables, excluded, resolver)? {
                 *expr = row;
                 return Ok(WalkControl::SkipChildren);
             }
@@ -2863,6 +2863,7 @@ fn bind_qualified(
                 &normalized_table_name,
                 referenced_tables,
                 scope.hidden_tables,
+                resolver,
             )?;
             let Some(row) = row else {
                 return Err(dialect.refusal_error(missing_column));
@@ -2876,20 +2877,29 @@ fn bind_qualified(
 }
 
 /// The row of the table `name` of the query as one value ([ast::Unresolved::WholeRow]). The
-/// tables of the enclosing queries come after those of the query. None when no table has the
-/// name.
+/// tables of the enclosing queries come after those of the query, and the nearest query comes
+/// first. None when no table has the name.
 fn whole_row(
     name: &str,
     tables: &mut TableReferences,
     excluded: &[TableInternalId],
+    resolver: &Resolver<'_>,
 ) -> Result<Option<Expr>> {
-    if joined_tables_named(tables, name, excluded).nth(1).is_some() {
-        crate::bail_error!(AmbiguousColumn, "table reference \"{name}\" is ambiguous");
+    let (found, second) = {
+        let mut of_query = joined_tables_named(tables, name, excluded);
+        let mut of_enclosing_query = outer_tables_named(tables, name);
+        match of_query.next() {
+            Some(table) => (Some(table), of_query.next()),
+            None => (of_enclosing_query.next(), of_enclosing_query.next()),
+        }
+    };
+    if second.is_some() {
+        return Err(resolver
+            .catalog
+            .dialect
+            .refusal_error(crate::dialect::Refusal::AmbiguousTable { table: name }));
     }
-    let Some((table_id, table, namespace)) = joined_tables_named(tables, name, excluded)
-        .next()
-        .or_else(|| outer_tables_named(tables, name).next())
-    else {
+    let Some((table_id, table, namespace)) = found else {
         return Ok(None);
     };
     if table.parenthesized_join_columns().is_some() {
@@ -2959,16 +2969,19 @@ fn joined_tables_named<'t>(
         .map(|table| (table.internal_id, &table.table, table.namespace))
 }
 
-/// The FROM items of the enclosing queries that `name` names, as [joined_tables_named] finds
-/// those of the query.
+/// The FROM items that `name` names in the nearest enclosing query that has one, as
+/// [joined_tables_named] finds those of the query.
 fn outer_tables_named<'t>(
     tables: &'t TableReferences,
     name: &'t str,
 ) -> impl Iterator<Item = (TableInternalId, &'t Table, NamespaceRef)> {
-    tables
+    let named = tables
         .outer_query_refs()
         .iter()
-        .filter(move |table| has_name_in_query(&table.identifier, &table.table, name))
+        .filter(move |table| has_name_in_query(&table.identifier, &table.table, name));
+    let nearest = named.clone().map(|table| table.scope_depth).min();
+    named
+        .filter(move |table| Some(table.scope_depth) == nearest)
         .map(|table| (table.internal_id, &table.table, table.namespace))
 }
 

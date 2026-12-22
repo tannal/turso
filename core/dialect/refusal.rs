@@ -52,6 +52,9 @@ pub enum Refusal<'a> {
         table: Option<&'a str>,
         column: &'a str,
     },
+    /// More than one table of one query has the name `table`, which stands for the row of a table.
+    /// Example: `SELECT t FROM t, other.t`.
+    AmbiguousTable { table: &'a str },
     /// No relation has the written name `name`.
     MissingRelation { name: &'a str },
     /// A scalar subquery has `columns` columns instead of one.
@@ -77,7 +80,9 @@ impl Refusal<'_> {
             | Self::MissingColumn { .. }
             | Self::UnknownQualifier { .. } => LimboError::UndefinedColumn,
             Self::MissingRelation { .. } => LimboError::UndefinedTable,
-            Self::AmbiguousColumn { .. } => LimboError::AmbiguousColumn,
+            Self::AmbiguousColumn { .. } | Self::AmbiguousTable { .. } => {
+                LimboError::AmbiguousColumn
+            }
             Self::AggregateNotAllowed { .. }
             | Self::AggregateOrWindowInSchemaExpr { window: false, .. } => {
                 LimboError::MisusedAggregate
@@ -148,6 +153,7 @@ impl Refusal<'_> {
                 table: None,
                 column,
             } => format!("ambiguous column name: {column}"),
+            Self::AmbiguousTable { table } => format!("ambiguous table name: {table}"),
             Self::MissingRelation { name } => format!("no such table: {name}"),
             Self::ScalarSubqueryColumnCount {
                 in_result_list: true,
