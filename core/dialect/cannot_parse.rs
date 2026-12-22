@@ -8,9 +8,8 @@ use crate::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, CompoundOrderByTerms,
-    Dependent, Dialect, DialectChecks, DialectTyper, DropColumnInTableForeignKey, ExistsQuery,
-    ForeignKeyColumnCountCheck, ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext,
-    SqliteCatalog, Visibility,
+    Dependent, Dialect, DialectChecks, DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck,
+    ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext, SqliteCatalog, Visibility,
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
@@ -197,10 +196,6 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
-    fn table_function_arguments_read_only_earlier_tables(&self) -> bool {
-        false
-    }
-
     fn join_condition_reads_only_tables_since_comma(&self) -> bool {
         false
     }
@@ -257,10 +252,6 @@ impl Dialect for DialectThatCannotParse {
     }
 
     fn supports_namespaces(&self) -> bool {
-        false
-    }
-
-    fn relation_names_unique_across_kinds(&self) -> bool {
         false
     }
 
@@ -397,15 +388,15 @@ impl Dialect for DialectThatCannotParse {
         CompoundOrderByTerms::AnyArm
     }
 
+    fn plain_with_query_sees_itself_and_later_queries(&self) -> bool {
+        true
+    }
+
     fn exists_drops_result_columns(&self, _query: &ExistsQuery) -> bool {
         true
     }
 
     fn binding_stops_at_first_error(&self) -> bool {
-        false
-    }
-
-    fn sort_term_allows_aggregate(&self) -> bool {
         false
     }
 
@@ -418,7 +409,7 @@ impl Dialect for DialectThatCannotParse {
         [Set, Returning, Where]
     }
 
-    fn having_makes_query_grouped(&self) -> bool {
+    fn having_or_sort_aggregate_makes_query_grouped(&self) -> bool {
         false
     }
 
@@ -430,20 +421,12 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
-    fn add_column_computes_default_for_existing_rows(&self) -> bool {
-        false
-    }
-
     fn constraint_errors_show_values(&self) -> bool {
         false
     }
 
     fn generates_integer_primary_keys(&self) -> bool {
         true
-    }
-
-    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
-        DropColumnInTableForeignKey::Refuse
     }
 
     fn converts_values_before_not_null(&self) -> bool {
@@ -490,6 +473,10 @@ impl DialectChecks for DialectThatCannotParse {
         _table: &str,
         _is_stored_root_table: &dyn Fn() -> bool,
     ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_taken_relation_name(&self, _name: &str) -> Result<()> {
         Ok(())
     }
 
@@ -547,6 +534,10 @@ impl DialectChecks for DialectThatCannotParse {
     }
 
     fn check_reads_sequence_as_relation(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_drop_of_foreign_key_column(&self, _table: &str, _column: &str) -> Result<()> {
         Ok(())
     }
 
