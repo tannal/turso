@@ -109,6 +109,10 @@ pub enum DialectWindowFunc {
 pub trait PartitionWindowFunc: Debug + Send + Sync {
     /// Creates the state for a new partition, before its first row.
     fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn WindowState>>;
+
+    /// True when a wrong frame offset is an error, although the function ignores the frame.
+    /// Example: in PostgreSQL, `ROWS -1 PRECEDING` is an error for `lag(x)` but not for `rank()`.
+    fn needs_valid_frame_offsets(&self) -> bool;
 }
 
 /// The state of one window call for one partition.

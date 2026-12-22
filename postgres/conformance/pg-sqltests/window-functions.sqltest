@@ -226,7 +226,6 @@ expect {
 }
 
 @setup rows
-@compat-gap "syntax:window-function"
 test window-function-with-a-frame-offset {
     SELECT a, b, row_number() OVER (ORDER BY a, b ROWS 1 PRECEDING) FROM wf ORDER BY a, b;
 }
@@ -240,9 +239,45 @@ expect {
     9|9|7
     |9|8
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a window frame with an offset is not supported
+
+@setup rows
+test window-functions-that-ignore-a-frame-offset {
+    SELECT a, b, rank() OVER w, dense_rank() OVER w, ntile(2) OVER w, percent_rank() OVER w, cume_dist() OVER w, avg(a) OVER w
+    FROM wf WHERE g = 1 WINDOW w AS (ORDER BY a ROWS 1 PRECEDING) ORDER BY a, b LIMIT 1;
+}
+expect {
+    1|1.0|1|1|1|0|0.25|1.00000000000000000000
+}
+
+# PostgreSQL does not compute an offset that no function of the window needs.
+@setup rows
+test window-function-with-a-negative-or-null-frame-offset {
+    SELECT a, rank() OVER (ORDER BY a ROWS -1 PRECEDING), row_number() OVER (ORDER BY a RANGE -1 PRECEDING), ntile(1) OVER (ORDER BY a ROWS NULL PRECEDING) FROM wf WHERE g = 3;
+}
+expect {
+    9|1|1|1
+}
+
+@setup rows
+test window-function-with-an-aggregate-that-needs-the-frame-offset {
+    SELECT rank() OVER w, sum(a) OVER w FROM wf WINDOW w AS (ORDER BY a ROWS -1 PRECEDING);
+}
+@sqlstate 22013
+expect error {
+    frame starting offset must not be negative
+}
+
+@setup rows
+@compat-gap "syntax:window-function"
+test window-function-with-a-division-by-zero-in-the-frame-offset {
+    SELECT rank() OVER (ORDER BY a ROWS 1/0 PRECEDING) FROM wf WHERE g = 3;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+expect @tursopg {
+    1
 }
 
 @setup rows

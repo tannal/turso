@@ -2132,8 +2132,10 @@ fn bind_typed_window(
         Some(resolver.catalog.typer().window_func(function)?)
     };
     let window = match &window_func {
-        Some(crate::dialect::DialectWindowFunc::Partition(_)) => {
-            check_typed_frame_has_no_offset(&window.frame)?;
+        Some(crate::dialect::DialectWindowFunc::Partition(func)) => {
+            if func.needs_valid_frame_offsets() {
+                check_typed_frame_has_no_offset(&window.frame)?;
+            }
             // The function cannot read the frame, so the call's frame changes nothing. A
             // frame over the whole partition makes core add every row before it asks for the
             // first value, so the function can read the row count, as ntile(2) must.
@@ -2287,8 +2289,8 @@ fn typed_window_of_frame_reader(
     }
 }
 
-/// Rejects a frame with an offset for a dialect window function that reads its partition,
-/// as in `rank() OVER (ROWS 1 PRECEDING)`.
+/// Rejects a frame with an offset for a dialect window function that reads its partition but
+/// needs a valid offset, as in `lag(a) OVER (ORDER BY a ROWS 1 PRECEDING)`.
 fn check_typed_frame_has_no_offset(frame: &crate::translate::plan::Frame) -> Result<()> {
     let has_offset = [&frame.start, &frame.end].into_iter().any(|bound| {
         matches!(
@@ -2297,10 +2299,9 @@ fn check_typed_frame_has_no_offset(frame: &crate::translate::plan::Frame) -> Res
         )
     });
     if has_offset {
-        // FIXME(pg-window): PostgreSQL ignores the frame of these functions but still computes
-        // the offset unless its planner removed the frame. `rank() OVER (ORDER BY a ROWS 1
-        // PRECEDING)` returns rank's values and `lag(a)` with `ROWS -1 PRECEDING` fails with
-        // 22013. Core never computes the offset of a function that reads its partition.
+        // FIXME(pg-window): PostgreSQL computes the offset and then ignores the frame: `lag(a)`
+        // with `ROWS -1 PRECEDING` fails with 22013. Core never computes the offset of a
+        // function that reads its partition.
         return Err(LimboError::NotSupported(
             "a window frame with an offset is not supported".to_string(),
         ));

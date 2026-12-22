@@ -25,7 +25,7 @@ use crate::functions::lsyscache::{
 use crate::functions::session::{CatalogLookup, Session, SessionState};
 use crate::functions::{
     datum, Call, Internal, PgFunction, PgRowFunction, PgSetFunction, PortFn, ResultColumn, Site,
-    WindowObject,
+    WindowObject, INVALID_OID,
 };
 use crate::namespace::acl::UsageCheck;
 use crate::typing::{Oid, TyperState};
@@ -652,6 +652,16 @@ impl PartitionWindowFunc for PgWindowCode {
             site: site_of(context.site),
             local_memory: Mutex::new(None),
         }))
+    }
+
+    /// PostgreSQL's planner replaces the frame of a function whose support function says that it
+    /// ignores the frame (`optimize_window_clauses`), so the offset is never computed. Each
+    /// support function of a window function in pg_proc says so.
+    ///
+    /// FIXME(pg-const-fold): PostgreSQL's planner computes a constant offset before that, so
+    /// `rank() OVER (ROWS 1/0 PRECEDING)` fails with a division by zero. tursopg returns rows.
+    fn needs_valid_frame_offsets(&self) -> bool {
+        self.row.prosupport == INVALID_OID
     }
 }
 

@@ -2850,6 +2850,10 @@ mod typing {
                 rank: 0,
             }))
         }
+
+        fn needs_valid_frame_offsets(&self) -> bool {
+            true
+        }
     }
 
     /// The state of one window function call for one partition: the count
