@@ -77,7 +77,7 @@ mod group_commit;
 pub(crate) use group_commit::{CommitCoordinator, GroupBatch, GroupWork};
 pub(crate) mod read_set;
 pub use read_set::RangeCheck;
-use read_set::{CheckedRanges, KeyRange, ReadTracking, TxReadSet};
+use read_set::{CheckedRanges, ReadTracking, TxReadSet};
 
 #[cfg(feature = "conn_raw_api")]
 use super::persistent_storage::logical_log::{
@@ -11021,17 +11021,27 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 continue;
             }
             let conflict = match ranges {
-                CheckedRanges::WholeTable => {
-                    let whole = KeyRange {
-                        lo: Bound::Unbounded,
-                        hi: Bound::Unbounded,
-                    };
-                    self.range_changed(tx, end_ts, table_id, check, &whole)?
-                }
-                CheckedRanges::Ranges(ranges) => {
+                CheckedRanges::WholeTable => self.range_changed(
+                    tx,
+                    end_ts,
+                    table_id,
+                    check,
+                    Bound::Unbounded,
+                    Bound::Unbounded,
+                )?,
+                CheckedRanges::Keys {
+                    probed_keys,
+                    ranges,
+                } => {
+                    let probes = probed_keys.iter().map(|probed| {
+                        (Bound::Included(probed.key()), Bound::Included(probed.key()))
+                    });
+                    let ranges = ranges
+                        .iter()
+                        .map(|range| (range.lo.as_ref(), range.hi.as_ref()));
                     let mut changed = false;
-                    for range in ranges {
-                        if self.range_changed(tx, end_ts, table_id, check, range)? {
+                    for (lo, hi) in probes.chain(ranges) {
+                        if self.range_changed(tx, end_ts, table_id, check, lo, hi)? {
                             changed = true;
                             break;
                         }
@@ -11050,32 +11060,31 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(())
     }
 
-    /// Whether another transaction changed a key of `range` of `table_id` in the window of
-    /// `tx`, as `check` sees it. A range with no key bound can be of a table or of an index,
-    /// so it walks both maps: a table has no entry in `index_rows`, and an index has no
-    /// rows in `rows`.
+    /// Whether another transaction changed a key from `lo` to `hi` of `table_id` in the
+    /// window of `tx`, as `check` sees it. A range with no key bound can be of a table or
+    /// of an index, so it walks both maps: a table has no entry in `index_rows`, and an
+    /// index has no rows in `rows`.
     fn range_changed(
         &self,
         tx: &Transaction<A>,
         end_ts: u64,
         table_id: MVTableId,
         check: RangeCheck,
-        range: &KeyRange,
+        lo: Bound<&RowKey>,
+        hi: Bound<&RowKey>,
     ) -> Result<bool> {
-        let key_kind = [&range.lo, &range.hi]
-            .into_iter()
-            .find_map(|bound| match bound {
-                Bound::Included(key) | Bound::Excluded(key) => Some(key.is_int_key()),
-                Bound::Unbounded => None,
-            });
+        let key_kind = [lo, hi].into_iter().find_map(|bound| match bound {
+            Bound::Included(key) | Bound::Excluded(key) => Some(key.is_int_key()),
+            Bound::Unbounded => None,
+        });
         if key_kind != Some(false) {
-            let row_id = |bound: &Bound<RowKey>, edge: i64| match bound {
+            let row_id = |bound: Bound<&RowKey>, edge: i64| match bound {
                 Bound::Included(key) => Bound::Included(RowID::new(table_id, key.clone())),
                 Bound::Excluded(key) => Bound::Excluded(RowID::new(table_id, key.clone())),
                 // All tables share one map, so the range stops at the edge of this table.
                 Bound::Unbounded => Bound::Included(RowID::new(table_id, RowKey::Int(edge))),
             };
-            let rows = (row_id(&range.lo, i64::MIN), row_id(&range.hi, i64::MAX));
+            let rows = (row_id(lo, i64::MIN), row_id(hi, i64::MAX));
             for entry in self.rows.range(rows) {
                 #[cfg(any(test, debug_assertions))]
                 self.read_check_chains.fetch_add(1, Ordering::Relaxed);
@@ -11088,7 +11097,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             let Some(index_rows) = self.index_rows.get(&table_id) else {
                 return Ok(false);
             };
-            fn index_key(bound: &Bound<RowKey>) -> Bound<&SortableIndexKey> {
+            fn index_key(bound: Bound<&RowKey>) -> Bound<&SortableIndexKey> {
                 match bound {
                     Bound::Included(RowKey::Record(key)) => Bound::Included(key.as_ref()),
                     Bound::Excluded(RowKey::Record(key)) => Bound::Excluded(key.as_ref()),
@@ -11098,7 +11107,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     }
                 }
             }
-            let keys = (index_key(&range.lo), index_key(&range.hi));
+            let keys = (index_key(lo), index_key(hi));
             for entry in index_rows.value().range::<SortableIndexKey, _>(keys) {
                 #[cfg(any(test, debug_assertions))]
                 self.read_check_chains.fetch_add(1, Ordering::Relaxed);

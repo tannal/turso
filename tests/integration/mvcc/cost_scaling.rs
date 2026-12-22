@@ -2851,10 +2851,11 @@ fn test_statement_without_foreign_key_check_records_no_range() {
     assert_eq!(work.read_ranges, 0, "autocommit: {work:?}");
 }
 
-/// A BEGIN CONCURRENT transaction records the reads of its foreign key checks: one point
-/// for each probe of the parent key, and nothing for the write of the child row.
+/// A BEGIN CONCURRENT transaction records the reads of its foreign key checks: each probe
+/// of a parent key records, the transaction keeps each probed key once, and the write of
+/// the child row records nothing.
 #[test]
-fn test_fk_check_records_one_point_for_each_probe() {
+fn test_fk_check_records_each_probed_parent_key_once() {
     let db = MvccTestDbNoConn::new_with_random_db();
     let conn = db.connect();
     run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
@@ -2865,18 +2866,18 @@ fn test_fk_check_records_one_point_for_each_probe() {
         "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id))",
     );
     run(&conn, "CREATE INDEX c_pid ON c(pid)");
-    run(&conn, "INSERT INTO p VALUES (1, 'a')");
+    run(&conn, "INSERT INTO p VALUES (1, 'a'), (2, 'b')");
     run(&conn, "BEGIN CONCURRENT");
     for (sql, ranges) in [
         ("INSERT INTO c VALUES (1, 1)", 1),
-        ("INSERT INTO c VALUES (2, 1), (3, 1)", 2),
+        ("INSERT INTO c VALUES (2, 1), (3, 2)", 2),
     ] {
         let (_, work) = run_measured(&conn, sql, &[]);
         assert_eq!(work.read_ranges, ranges, "`{sql}`: {work:?}");
     }
-    // The check of each row opens and closes its own parent cursor, so each probe is a
-    // range of its own.
-    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Existence), 3);
+    // The check of each row opens and closes its own parent cursor. Two of the three
+    // probes read the key of parent 1.
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Existence), 2);
     assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 0);
     run(&conn, "COMMIT");
 
@@ -2915,11 +2916,12 @@ fn test_fk_action_records_reads_not_write_positioning() {
     // (1). The IdxDelete seeks are at the row where the scan of the action is, so they
     // record nothing and the scan continues its range.
     assert_eq!(work.read_ranges, 8, "{work:?}");
-    // The ranges of each cursor join. The probes of keys check only whether the keys
-    // exist: one range for each scan of `c_pid`, and one for each of the 3 parent cursors,
-    // which each child opens and closes. The table cursor of the action reads the rows of
-    // `c`, so it checks their versions.
-    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Existence), 5);
+    // The probes of keys check only whether the keys exist. The transaction keeps each
+    // probed key once: the key of parent 1 in `c_pid`, which both scans read, and the key
+    // of parent 1 in `p`, which each of the 3 children reads through its own cursor. The
+    // table cursor of the action reads the rows of `c`, so it checks their versions, and
+    // its seeks of rows that follow each other join into one range.
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Existence), 2);
     assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 1);
     run(&conn, "COMMIT");
     let rows: Vec<Vec<Value>> = run_measured(&conn, "SELECT id FROM c", &[]).0;

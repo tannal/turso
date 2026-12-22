@@ -2840,8 +2840,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         }
     }
 
-    /// Adds a range that the cursor read. A cursor with more ranges than it keeps records
-    /// the whole table and stops recording.
+    /// Adds a range that the cursor read. A cursor with more ranges than it keeps moves
+    /// them to its transaction and goes on.
     fn add_read_range(
         &mut self,
         start: Bound<RowKey>,
@@ -2852,13 +2852,11 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             return;
         };
         if !ranges.push(start, end, dir) {
-            let ranges = self
-                .read_ranges
-                .take()
-                .expect("the cursor records its reads");
-            let mut read_set = self.tx_shared.read_set.lock();
-            read_set.read_whole_table(self.table_id, ranges.check);
-            read_set.cursor_closed(self.table_id, *ranges);
+            let moved = std::mem::take(&mut ranges.ranges);
+            self.tx_shared
+                .read_set
+                .lock()
+                .cursor_moved_ranges(self.table_id, ranges.check, moved);
         }
     }
 

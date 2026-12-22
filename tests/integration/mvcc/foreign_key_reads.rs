@@ -1615,6 +1615,68 @@ fn writer_that_is_not_concurrent_cannot_write_on_an_old_snapshot() {
 }
 
 #[test]
+fn child_inserts_of_many_parents_do_not_conflict_with_a_new_parent() {
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        let db = parents_and_children("", child_indexes);
+        connect(&db)
+            .execute(
+                "INSERT INTO parent SELECT value, 'code ' || value, NULL \
+                 FROM generate_series(100, 1699)",
+            )
+            .unwrap();
+        let child_writer = begin(&db);
+        // One statement with a child of each parent, in an order that is not the order
+        // of the parents, and then one statement for each of 1,100 other children.
+        child_writer
+            .execute(
+                "INSERT INTO child SELECT 1000 + value, 100 + (value * 7) % 500, NULL \
+                 FROM generate_series(0, 499)",
+            )
+            .unwrap();
+        for i in 0..1100 {
+            child_writer
+                .execute(format!(
+                    "INSERT INTO child VALUES ({}, {}, 'code {}')",
+                    5000 + i,
+                    600 + i,
+                    600 + (i * 13) % 1100
+                ))
+                .unwrap();
+        }
+        connect(&db)
+            .execute("INSERT INTO parent VALUES (5, 'e', 'five')")
+            .unwrap();
+
+        child_writer
+            .execute("COMMIT")
+            .unwrap_or_else(|error| panic!("{child_indexes:?}: {error}"));
+        assert_eq!(orphans(&db), Vec::<i64>::new());
+    }
+}
+
+#[test]
+fn delete_of_many_parents_does_not_conflict_with_a_child_of_another_parent() {
+    let db = parents_and_children("", ChildIndexes::Yes);
+    connect(&db)
+        .execute(
+            "INSERT INTO parent SELECT value, 'code ' || value, NULL \
+             FROM generate_series(100, 1699)",
+        )
+        .unwrap();
+    let parent_deleter = begin(&db);
+    parent_deleter
+        .execute("DELETE FROM parent WHERE id >= 100")
+        .unwrap();
+    connect(&db)
+        .execute("INSERT INTO child VALUES (20, 2, 'b')")
+        .unwrap();
+
+    parent_deleter.execute("COMMIT").unwrap();
+    assert_eq!(orphans(&db), Vec::<i64>::new());
+    assert_eq!(count(&db, "SELECT count(*) FROM parent"), 2);
+}
+
+#[test]
 fn delete_of_a_parent_without_children_does_not_conflict_with_a_child_of_another_parent() {
     // Without an index on the foreign key columns of the child table, the DELETE reads
     // the whole child table, and child 20 is a change of it.

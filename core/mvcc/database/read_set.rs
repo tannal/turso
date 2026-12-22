@@ -3,20 +3,27 @@
 //! A cursor records its reads only when its transaction needs them at COMMIT. It records
 //! one range for each seek, rewind or existence probe, from the start of the walk to the
 //! key where the walk stopped, and nothing for each step. It keeps its ranges and moves
-//! them to the [`TxReadSet`] of its transaction once, when it closes.
+//! them to the [`TxReadSet`] of its transaction when it closes.
+//!
+//! A probe reads the keys that are equal to one key. The transaction keeps each probed
+//! key once and never makes it wider. A transaction probes a few keys for each row that
+//! it writes, so the probed keys grow with its write set and need no limit. The limits
+//! below are for the other ranges, the walks of more than one key.
 
 use crate::mvcc::database::{MVTableId, RowKey};
 use crate::translate::plan::IterationDirection;
 use crate::{turso_assert, TransactionMode};
 use rustc_hash::FxHashMap as HashMap;
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::ops::Bound;
 
-/// The most ranges that a cursor keeps. Past it, the cursor records the whole table.
-pub(super) const MAX_RANGES_PER_CURSOR: usize = 128;
-/// The most ranges that a transaction keeps for one table or index and check. Past it,
-/// the transaction records the whole table.
-const MAX_RANGES_PER_TABLE: usize = 1024;
+/// The most ranges that a cursor keeps. Past it, the cursor moves its ranges to its
+/// transaction.
+const MAX_RANGES_PER_CURSOR: usize = 128;
+/// The most ranges of more than one key that a transaction keeps for one table or index
+/// and check. Past it, the transaction records the whole table.
+pub(super) const MAX_RANGES_PER_TABLE: usize = 1024;
 
 /// Which reads the cursors of a transaction record. The transaction decides it once,
 /// when it begins.
@@ -86,6 +93,35 @@ pub(in crate::mvcc) struct KeyRange {
     pub(super) hi: Bound<RowKey>,
 }
 
+impl KeyRange {
+    /// The key of the range, when the range holds only keys that are equal to one key.
+    /// An index key with fewer columns is equal to each key that starts with it, so the
+    /// key is the bound with fewer columns: it covers both bounds.
+    fn probed_key(&self) -> Option<&RowKey> {
+        match (&self.lo, &self.hi) {
+            (Bound::Included(lo), Bound::Included(hi)) if lo == hi => {
+                Some(if num_cols(hi) < num_cols(lo) { hi } else { lo })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A key that a probe read. Keys with different numbers of columns are different here,
+/// so that the keys have a total order: a prefix of an index key compares equal to each
+/// key that starts with it, and two such keys are not equal to each other.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ProbedKey {
+    num_cols: usize,
+    key: RowKey,
+}
+
+impl ProbedKey {
+    pub(crate) fn key(&self) -> &RowKey {
+        &self.key
+    }
+}
+
 /// The ranges that one cursor read.
 #[derive(Debug)]
 pub(crate) struct CursorReadRanges {
@@ -116,7 +152,8 @@ impl CursorReadRanges {
 
     /// Adds the range from `start` to `end` that a walk in `dir` read. The range joins
     /// the last range when it starts in it or right after it. Returns false when the
-    /// cursor has more ranges than [`MAX_RANGES_PER_CURSOR`].
+    /// cursor has more ranges than [`MAX_RANGES_PER_CURSOR`]. The cursor then moves its
+    /// ranges to its transaction.
     pub(crate) fn push(
         &mut self,
         start: Bound<RowKey>,
@@ -249,18 +286,24 @@ pub(in crate::mvcc) struct TxReadSet {
 pub(super) enum CheckedRanges<'a> {
     /// Each key: the transaction read the whole table, or a cursor of it is still open.
     WholeTable,
-    /// The keys in these ranges.
-    Ranges(&'a [KeyRange]),
+    /// The keys that are equal to a probed key, and the keys in the ranges.
+    Keys {
+        probed_keys: &'a BTreeSet<ProbedKey>,
+        ranges: &'a [KeyRange],
+    },
 }
 
 /// The ranges of one table or index and check.
 #[derive(Debug, Default)]
 struct TableRanges {
+    /// The keys that probes read, each key once.
+    probed_keys: BTreeSet<ProbedKey>,
+    /// The ranges that are not the read of a probe.
     ranges: Vec<KeyRange>,
-    /// The transaction read the whole table. `ranges` is then empty.
+    /// The transaction read the whole table. `probed_keys` and `ranges` are then empty.
     whole_table: bool,
-    /// The cursors that record ranges of the table and are not closed yet. Their ranges
-    /// are not in `ranges`.
+    /// The cursors that record ranges of the table and are not closed yet. The ranges
+    /// that they keep are not in `probed_keys` and `ranges`.
     open_cursors: u32,
 }
 
@@ -275,16 +318,30 @@ impl TxReadSet {
 
     /// Takes the ranges of a cursor that closes.
     pub(in crate::mvcc) fn cursor_closed(&mut self, table_id: MVTableId, cursor: CursorReadRanges) {
-        let table = self
-            .tables
-            .get_mut(&(table_id, cursor.check))
-            .expect("a cursor that records ranges counted itself when it opened");
+        let table = self.recorded_table(table_id, cursor.check);
         turso_assert!(
             table.open_cursors > 0,
             "more cursors closed than opened for a table"
         );
         table.open_cursors -= 1;
-        table.add(cursor.ranges.into_iter());
+        table.add(cursor.ranges);
+    }
+
+    /// Takes `ranges`, which a cursor of `table_id` that stays open recorded with `check`.
+    pub(in crate::mvcc) fn cursor_moved_ranges(
+        &mut self,
+        table_id: MVTableId,
+        check: RangeCheck,
+        ranges: Vec<KeyRange>,
+    ) {
+        self.recorded_table(table_id, check).add(ranges);
+    }
+
+    /// The ranges of `table_id` with `check`, which an open cursor records.
+    fn recorded_table(&mut self, table_id: MVTableId, check: RangeCheck) -> &mut TableRanges {
+        self.tables
+            .get_mut(&(table_id, check))
+            .expect("a cursor that records ranges counted itself when it opened")
     }
 
     /// Each table or index and check that the transaction read, with the ranges that
@@ -298,21 +355,17 @@ impl TxReadSet {
             let ranges = if table.whole_table || table.open_cursors > 0 {
                 CheckedRanges::WholeTable
             } else {
-                CheckedRanges::Ranges(&table.ranges)
+                CheckedRanges::Keys {
+                    probed_keys: &table.probed_keys,
+                    ranges: &table.ranges,
+                }
             };
             (table_id, check, ranges)
         })
     }
-    /// Records that the transaction read all of `table_id`.
-    pub(crate) fn read_whole_table(&mut self, table_id: MVTableId, check: RangeCheck) {
-        self.tables
-            .entry((table_id, check))
-            .or_default()
-            .read_whole();
-    }
 
-    /// The number of ranges with `check` that closed cursors recorded. A whole table
-    /// counts as one.
+    /// The number of probed keys and ranges with `check` that closed cursors recorded. A
+    /// whole table counts as one.
     #[cfg(any(test, debug_assertions))]
     pub(super) fn range_count(&self, check: RangeCheck) -> usize {
         self.tables
@@ -322,42 +375,62 @@ impl TxReadSet {
                 if table.whole_table {
                     1
                 } else {
-                    table.ranges.len()
+                    table.probed_keys.len() + table.ranges.len()
                 }
             })
             .sum()
     }
 
-    /// The ranges of `table_id`, whether they are the whole table, and the count of the
+    /// The probed keys of `table_id` as ranges of one key, in key order, and then its
+    /// other ranges. Also whether the ranges are the whole table, and the count of the
     /// cursors that still record it.
     #[cfg(test)]
     pub(super) fn table_ranges(
         &self,
         table_id: MVTableId,
         check: RangeCheck,
-    ) -> Option<(&[KeyRange], bool, u32)> {
-        self.tables
-            .get(&(table_id, check))
-            .map(|table| (&table.ranges[..], table.whole_table, table.open_cursors))
+    ) -> Option<(Vec<KeyRange>, bool, u32)> {
+        self.tables.get(&(table_id, check)).map(|table| {
+            let ranges = table
+                .probed_keys
+                .iter()
+                .map(|probed| KeyRange {
+                    lo: Bound::Included(probed.key.clone()),
+                    hi: Bound::Included(probed.key.clone()),
+                })
+                .chain(table.ranges.iter().cloned())
+                .collect();
+            (ranges, table.whole_table, table.open_cursors)
+        })
     }
 }
 
 impl TableRanges {
-    /// Adds `ranges`. Past [`MAX_RANGES_PER_TABLE`] ranges, the table is read whole.
-    fn add(&mut self, ranges: impl ExactSizeIterator<Item = KeyRange>) {
+    /// Adds `ranges`. A probed key is kept once. Past [`MAX_RANGES_PER_TABLE`] other
+    /// ranges, the table is read whole.
+    fn add(&mut self, ranges: Vec<KeyRange>) {
         if self.whole_table {
             return;
         }
-        if self.ranges.len() + ranges.len() > MAX_RANGES_PER_TABLE {
-            self.read_whole();
-            return;
+        for range in ranges {
+            if let Some(key) = range.probed_key() {
+                self.probed_keys.insert(ProbedKey {
+                    num_cols: num_cols(key),
+                    key: key.clone(),
+                });
+            } else if self.ranges.len() < MAX_RANGES_PER_TABLE {
+                self.ranges.push(range);
+            } else {
+                self.read_whole();
+                return;
+            }
         }
-        self.ranges.extend(ranges);
     }
 
-    /// Records the whole table, which covers each range.
+    /// Records the whole table, which covers each key and range.
     fn read_whole(&mut self) {
         self.whole_table = true;
+        self.probed_keys = BTreeSet::new();
         self.ranges = Vec::new();
     }
 }

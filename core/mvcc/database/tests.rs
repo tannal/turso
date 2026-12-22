@@ -1480,43 +1480,77 @@ fn test_seek_to_write_at_current_row_keeps_open_range() {
     );
 }
 
-/// Seeks at keys that follow each other join into one range. Past
-/// `MAX_RANGES_PER_CURSOR` ranges, the cursor records the whole table and stops
-/// recording.
+/// Seeks at keys that follow each other join into one range, and the transaction keeps a
+/// probed key once. A cursor with more than `MAX_RANGES_PER_CURSOR` ranges moves them to
+/// its transaction, and no number of probed keys makes the transaction read the whole
+/// table.
 #[test]
-fn test_read_ranges_join_and_widen_to_whole_table() {
+fn test_read_ranges_join_and_probed_keys_do_not_widen() {
     let (db, tx_id, table_id) = setup_recording_db(&(1..=12).collect::<Vec<_>>());
-    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
-    for key in [2, 3, 4, 8] {
-        let found = cursor
-            .seek(SeekKey::TableRowId(key), SeekOp::GE { eq_only: true })
-            .unwrap();
-        assert!(matches!(found, IOResult::Done(SeekResult::Found)));
+    for keys in [&[2, 3, 4, 8][..], &[8]] {
+        let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+        for key in keys {
+            let found = cursor
+                .seek(SeekKey::TableRowId(*key), SeekOp::GE { eq_only: true })
+                .unwrap();
+            assert!(matches!(found, IOResult::Done(SeekResult::Found)));
+        }
     }
-    drop(cursor);
+    // The probed key comes first, and then the range of the keys that follow each other.
     assert_eq!(
         recorded_int_ranges(&db, tx_id, table_id),
         (
             vec![
-                (Bound::Included(2), Bound::Included(4)),
                 (Bound::Included(8), Bound::Included(8)),
+                (Bound::Included(2), Bound::Included(4)),
             ],
             false
         )
     );
 
-    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
-    let seeks = read_set::MAX_RANGES_PER_CURSOR as i64 + 10;
-    for i in 0..seeks {
+    let probes = 2 * read_set::MAX_RANGES_PER_TABLE as i64;
+    // The second cursor probes the same keys again, which adds nothing.
+    for _ in 0..2 {
+        let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+        for i in 0..probes {
+            let found = cursor
+                .seek(
+                    SeekKey::TableRowId(1000 + 2 * i),
+                    SeekOp::GE { eq_only: true },
+                )
+                .unwrap();
+            assert!(matches!(found, IOResult::Done(SeekResult::NotFound)));
+        }
+    }
+    let (ranges, whole_table) = recorded_int_ranges(&db, tx_id, table_id);
+    assert!(!whole_table);
+    assert_eq!(ranges.len(), 2 + probes as usize);
+}
+
+/// The transaction keeps up to `MAX_RANGES_PER_TABLE` ranges of more than one key that do
+/// not join. Past that number, it reads the whole table.
+#[test]
+fn test_read_ranges_of_many_walks_widen_to_whole_table() {
+    let walks = read_set::MAX_RANGES_PER_TABLE as i64;
+    let (db, tx_id, table_id) = setup_recording_db(&(1..=3 * (walks + 1)).collect::<Vec<_>>());
+    // Walk `i` reads the keys 3i+1 and 3i+2. The key 3i+3 is between two walks.
+    let walk = |i: i64| {
+        let mut cursor = recording_table_cursor(&db, tx_id, table_id);
         let found = cursor
             .seek(
-                SeekKey::TableRowId(1000 + 2 * i),
-                SeekOp::GE { eq_only: true },
+                SeekKey::TableRowId(3 * i + 1),
+                SeekOp::GE { eq_only: false },
             )
             .unwrap();
-        assert!(matches!(found, IOResult::Done(SeekResult::NotFound)));
-    }
-    drop(cursor);
+        assert!(matches!(found, IOResult::Done(SeekResult::Found)));
+        step_n(&mut cursor, IterationDirection::Forwards, 1);
+    };
+    (0..walks).for_each(walk);
+    let (ranges, whole_table) = recorded_int_ranges(&db, tx_id, table_id);
+    assert!(!whole_table);
+    assert_eq!(ranges.len(), walks as usize);
+
+    walk(walks);
     assert_eq!(recorded_int_ranges(&db, tx_id, table_id), (vec![], true));
 }
 
