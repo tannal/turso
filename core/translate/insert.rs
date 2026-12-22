@@ -30,10 +30,11 @@ use crate::{
         },
         expand::CteScope,
         expr::{
-            bind_and_rewrite_expr, emit_returning_results, emit_returning_scan_back,
-            emit_typed_constraint_values_output, restore_returning_row_image_in_cache,
-            seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
-            walk_expr, BindScope, NoConstantOptReason, ReturningBufferCtx, WalkControl,
+            bind_and_rewrite_expr, bind_names_and_subqueries, emit_returning_results,
+            emit_returning_scan_back, emit_typed_constraint_values_output,
+            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
+            translate_expr, translate_expr_no_constant_opt, walk_expr, BindScope,
+            NoConstantOptReason, QueryBindContext, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
             emit_fk_child_new_key_check, emit_guarded_fk_decrement, emit_scan_fk_children,
@@ -2509,8 +2510,13 @@ fn bind_insert_values(
                             // No tables are in scope, so a double-quoted name is a
                             // string when DQS is on and any other name is an error.
                             let mut no_tables = TableReferences::new(vec![], vec![]);
+                            // Binding a call of an SQL function can put a subquery
+                            // in the row. Then the row as written becomes a query.
+                            let as_written = resolver.typing.row_as_written(&*values_expr);
+                            let row_query = QueryBindContext::default();
                             let value_scope = BindScope {
                                 completion: crate::translate::expr::FinishMode::ByCaller,
+                                query: as_written.as_ref().map(|_| &row_query),
                                 ..*scope
                             };
                             // FIXME(pg-insert-row): PostgreSQL types the whole row before it
@@ -2518,12 +2524,23 @@ fn bind_insert_values(
                             // 42P08. Bind the whole row first, then cast.
                             for row in values_expr.iter_mut() {
                                 for (position, expr) in row.iter_mut().enumerate() {
-                                    bind_and_rewrite_expr(
-                                        expr,
-                                        Some(&mut no_tables),
-                                        &value_scope,
-                                        resolver,
-                                    )?;
+                                    if as_written.is_some() {
+                                        bind_names_and_subqueries(
+                                            expr,
+                                            Some(&mut no_tables),
+                                            &value_scope,
+                                            resolver,
+                                            binder,
+                                            connection,
+                                        )?;
+                                    } else {
+                                        bind_and_rewrite_expr(
+                                            expr,
+                                            Some(&mut no_tables),
+                                            &value_scope,
+                                            resolver,
+                                        )?;
+                                    }
                                     // Convert each value to its target column's type.
                                     resolver.typing.assign_insert_value(
                                         expr,
@@ -2532,7 +2549,13 @@ fn bind_insert_values(
                                     )?;
                                 }
                             }
-                            values = values_expr.pop().unwrap_or_else(Vec::new);
+                            match as_written {
+                                Some(row) if !row_query.subqueries.borrow().is_empty() => {
+                                    *values_expr = row;
+                                    inserting_multiple_rows = true;
+                                }
+                                _ => values = values_expr.pop().unwrap_or_else(Vec::new),
+                            }
                         }
                     }
                     _ => inserting_multiple_rows = true,
@@ -2573,7 +2596,7 @@ enum InsertSource {
     Query(Box<BoundQuery>),
 }
 
-/// A single row without subqueries was bound by bind_insert_values. The other
+/// A single row that needs no subquery was bound by bind_insert_values. The other
 /// sources use a coroutine whose registers are assigned during compilation.
 fn bind_insert_source(
     body: InsertBody,

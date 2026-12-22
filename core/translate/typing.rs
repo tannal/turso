@@ -124,6 +124,13 @@ impl TyperHandle {
         }
     }
 
+    /// A copy of `row`, the VALUES of an INSERT, from before it is bound. Binding can replace a call
+    /// of an SQL function with a body that has a subquery. None without a typer, because no
+    /// function has such a body then.
+    pub(super) fn row_as_written<Row: Clone>(&self, row: &Row) -> Option<Row> {
+        self.0.as_ref().map(|_| row.clone())
+    }
+
     /// Calls [StatementTypingState::assign_insert_value].
     pub(super) fn assign_insert_value<'c>(
         &self,
