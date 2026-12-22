@@ -1109,8 +1109,9 @@ pub(crate) fn with_case_test<T>(
 /// result. Without such a row, a row with a NULL test and no false test makes the result NULL.
 /// Example: `1.5::float8 IN (SELECT 1.5::float4)` calls `float84eq`, which no index search can run.
 ///
-/// The left side is computed for each row, so it is not computed when there is no row, as in
-/// PostgreSQL.
+/// As in PostgreSQL's hashed subplan, the left side is computed once, before the first test, and
+/// not at all when the subquery has no row. Example: `nextval('s') IN (SELECT float4_col ..)`
+/// takes one value from the sequence.
 // FIXME(pg-opfamily): SLOW. This reads the rows of the subquery again for each left value, so
 // 3000 rows against 3000 values is up to 9 million calls. Search the temporary index with
 // PostgreSQL's comparison function for the two types instead, such as `btfloat84cmp`.
@@ -1131,13 +1132,25 @@ pub(super) fn emit_in_subquery_scan(
         cursor_id,
         pc_if_empty: done,
     });
+    let lhs_columns = in_operand_columns(lhs)?;
+    // Each test has two argument registers: the left value and the stored value.
+    let args_start = program.alloc_registers(2 * lhs_columns.len());
+    for (column, lhs) in lhs_columns.iter().enumerate() {
+        translate_expr(
+            program,
+            referenced_tables,
+            lhs,
+            args_start + 2 * column,
+            resolver,
+        )?;
+    }
+    // A label stands after the instruction before it. A constant left side moves to the code that
+    // runs once before the first row, and would take the start of the loop with it.
+    program.emit_insn(Insn::Noop);
     let loop_start = program.allocate_label();
     program.preassign_label_to_next_insn(loop_start);
-    for (column, (lhs, test)) in in_operand_columns(lhs)?.into_iter().zip(tests).enumerate() {
-        // Each test has its own registers, because a constant left side is computed once, before
-        // the loop.
-        let args = program.alloc_registers(2);
-        translate_expr(program, referenced_tables, lhs, args, resolver)?;
+    for (column, (lhs, test)) in lhs_columns.into_iter().zip(tests).enumerate() {
+        let args = args_start + 2 * column;
         program.emit_insn(Insn::Column {
             cursor_id,
             column,
