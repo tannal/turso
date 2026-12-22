@@ -960,7 +960,7 @@ pub(super) fn translate_alter_table(
             let constraints = col_def.constraints.clone();
             let typing = crate::schema::ColumnTyping {
                 typer: resolver.catalog.typer_if_any(),
-                search_order: resolver.catalog.search_order(),
+                search_order: resolver.catalog.search_order_with_catalog(),
                 usage_role: resolver.catalog.usage_role(),
             };
             let mut column = Column::from_definition(
@@ -1453,7 +1453,7 @@ pub(super) fn translate_alter_table(
                         )?;
                         let typing = crate::schema::ColumnTyping {
                             typer: resolver.catalog.typer_if_any(),
-                            search_order: resolver.catalog.search_order(),
+                            search_order: resolver.catalog.search_order_with_catalog(),
                             usage_role: resolver.catalog.usage_role(),
                         };
                         let replacement_column =

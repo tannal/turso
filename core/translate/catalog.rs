@@ -45,6 +45,9 @@ pub(crate) struct CatalogContext<'a> {
     /// The first one is where CREATE puts an object whose name has no
     /// qualifier.
     search_order: crate::namespace::SearchOrder,
+    /// `search_order`, and the root namespace of main, which holds the dialect's catalog, at
+    /// the catalog's place. The typer looks up unqualified names in this order.
+    search_order_with_catalog: crate::namespace::SearchOrder,
     /// The role that needs USAGE on a schema to look up an object in it, as in `app.t`.
     /// None for an internal statement or a superuser. The typer shares it.
     usage_role: UsageRole,
@@ -105,6 +108,9 @@ impl<'a> CatalogContext<'a> {
         search_path: Option<&[String]>,
     ) -> Self {
         let has_temp_schema = temp_database.read().is_some();
+        let search_order = qualifiers.search_order_targets(search_path);
+        let search_order_with_catalog =
+            qualifiers.search_order_with_catalog(search_path, dialect.catalog_namespace_name());
         Self {
             schema,
             database_schemas,
@@ -116,7 +122,8 @@ impl<'a> CatalogContext<'a> {
             dialect,
             database_scope: RefCell::new(None),
             has_temp_schema,
-            search_order: qualifiers.search_order_targets(search_path),
+            search_order,
+            search_order_with_catalog,
             usage_role: UsageRole::none(),
         }
     }
@@ -128,14 +135,16 @@ impl<'a> CatalogContext<'a> {
     /// `permission denied` (see [`CatalogContext::check_namespace_usage`]).
     pub(super) fn require_usage_for(&mut self, role: RoleId) {
         let (schema, dialect) = (self.schema, self.dialect.clone());
-        self.search_order
-            .retain(|namespace| role_may_use_namespace(&*dialect, schema, *namespace, role));
+        for order in [&mut self.search_order, &mut self.search_order_with_catalog] {
+            order.retain(|namespace| role_may_use_namespace(&*dialect, schema, *namespace, role));
+        }
         self.usage_role.set_statement_role(role);
     }
 
-    /// The search path: where the statement looks up an unqualified name, in order.
-    pub(super) fn search_order(&self) -> &[NamespaceRef] {
-        &self.search_order
+    /// Where the statement looks up a type, function, operator or catalog table that is written
+    /// without a schema, in order. The dialect's catalog is the root namespace of main.
+    pub(super) fn search_order_with_catalog(&self) -> &[NamespaceRef] {
+        &self.search_order_with_catalog
     }
 
     /// Runs `f` with no USAGE checks, for an expression of a definition that
@@ -205,6 +214,7 @@ impl<'a> CatalogContext<'a> {
             database_scope: RefCell::new(self.database_scope.borrow().clone()),
             has_temp_schema: self.has_temp_schema,
             search_order: self.search_order.clone(),
+            search_order_with_catalog: self.search_order_with_catalog.clone(),
             usage_role: self.usage_role.clone(),
         }
     }
@@ -386,18 +396,19 @@ impl<'a> CatalogContext<'a> {
     where
         F: Fn(&Schema, NamespaceId, &str) -> bool,
     {
-        self.find_unqualified_existing(object_name, namespace_has_object)
+        self.find_unqualified_existing(object_name, &self.search_order, namespace_has_object)
             .ok_or_else(|| LimboError::UndefinedTable(format!("no such object: {object_name}")))
     }
 
     /// The namespace of an object named without a qualifier: temp when it
-    /// has the object, else the first namespace of the search order that
-    /// has it. When none has it, the first namespace of the search order,
+    /// has the object, else the first namespace of `search_order` that
+    /// has it. When none has it, the first namespace of `search_order`,
     /// where the caller reports the object missing or does nothing for IF
     /// EXISTS. None only when the search order is empty.
     fn find_unqualified_existing<F>(
         &self,
         object_name: &str,
+        search_order: &[NamespaceRef],
         namespace_has_object: F,
     ) -> Option<NamespaceRef>
     where
@@ -414,7 +425,7 @@ impl<'a> CatalogContext<'a> {
             return Some(NamespaceRef::root_of(crate::TEMP_DB_ID));
         }
 
-        self.search_order
+        search_order
             .iter()
             .copied()
             .find(|namespace| {
@@ -422,7 +433,7 @@ impl<'a> CatalogContext<'a> {
                     namespace_has_object(schema, namespace.id, object_name)
                 })
             })
-            .or_else(|| self.search_order.first().copied())
+            .or_else(|| search_order.first().copied())
     }
 
     /// The namespace of the table, view or materialized view named
@@ -546,8 +557,16 @@ impl<'a> CatalogContext<'a> {
             return Some(namespace);
         }
 
-        let found =
-            self.find_unqualified_existing(table_name, Self::namespace_has_table_like_object);
+        let search_order = if self.dialect.is_catalog_relation(table_name) {
+            &self.search_order_with_catalog
+        } else {
+            &self.search_order
+        };
+        let found = self.find_unqualified_existing(
+            table_name,
+            search_order,
+            Self::namespace_has_table_like_object,
+        );
         match found {
             Some(namespace)
                 if self.with_schema(namespace.database_id, |schema| {
@@ -624,7 +643,11 @@ impl<'a> CatalogContext<'a> {
             return self.resolve_namespace(qualified_name).map(Some);
         }
 
-        Ok(self.find_unqualified_existing(qualified_name.name.as_str(), Self::namespace_has_index))
+        Ok(self.find_unqualified_existing(
+            qualified_name.name.as_str(),
+            &self.search_order,
+            Self::namespace_has_index,
+        ))
     }
 
     fn namespace_has_index(schema: &Schema, namespace: NamespaceId, index_name: &str) -> bool {
@@ -648,9 +671,11 @@ impl<'a> CatalogContext<'a> {
     }
 
     pub(super) fn find_existing_sequence(&self, seq_name: &str) -> Option<NamespaceRef> {
-        self.find_unqualified_existing(seq_name, |schema, namespace, seq_name| {
-            schema.get_sequence(namespace, seq_name).is_some()
-        })
+        self.find_unqualified_existing(
+            seq_name,
+            &self.search_order,
+            |schema, namespace, seq_name| schema.get_sequence(namespace, seq_name).is_some(),
+        )
     }
 
     /// The namespace and bare name of the sequence whose mangled name is

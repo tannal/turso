@@ -608,6 +608,14 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn catalog_namespace_name(&self) -> Option<&'static str> {
+        Some("pg_catalog")
+    }
+
+    fn is_catalog_relation(&self, name: &str) -> bool {
+        is_catalog_relation_name(name)
+    }
+
     // FIXME(pg-catalog): PostgreSQL fires the row triggers of one event in
     // the order of their names. The trigger that a foreign key has on its
     // parent table has the name RI_ConstraintTrigger_a_<oid>, with the OID of
@@ -4289,25 +4297,23 @@ fn declared_relation_name(schema: &Schema, namespace: NamespaceId, name: &str) -
 }
 
 /// The oid of the relation that the name `name`, written without a schema,
-/// finds: a catalog, since pg_catalog is searched first, or else the first
-/// relation of that name in the search path. Names are compared exactly.
+/// finds: the first relation of that name in the search path, where the root
+/// namespace is pg_catalog at its place. Names are compared exactly.
 fn visible_relation_oid(conn: &Connection, schema: &Schema, name: &str) -> Option<i64> {
     let catalog = crate::classes::class_catalog(schema)?;
-    if let Some(class) = catalog.get_by_relname(NamespaceId::ROOT, name) {
-        return Some(class.oid);
-    }
-    if let Some(oid) = catalog_oid_by_name(name) {
-        return Some(oid);
-    }
-    conn.search_order()
+    conn.search_order_with_catalog()
         .into_iter()
-        .filter(|qualifier| qualifier.target.database_id == MAIN_DB_ID)
-        .map(|qualifier| qualifier.target.id)
-        .filter(|namespace| !namespace.is_root())
+        .filter(|namespace| namespace.database_id == MAIN_DB_ID)
         .find_map(|namespace| {
+            if namespace.id.is_root() {
+                return catalog
+                    .get_by_relname(NamespaceId::ROOT, name)
+                    .map(|class| class.oid)
+                    .or_else(|| catalog_oid_by_name(name));
+            }
             catalog
                 .classes()
-                .find(|class| class.relnamespace == namespace && is_named(class, name))
+                .find(|class| class.relnamespace == namespace.id && is_named(class, name))
                 .map(|class| class.oid)
         })
 }

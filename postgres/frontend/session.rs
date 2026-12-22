@@ -45,11 +45,11 @@ use turso_pg_parser::foreign_key_tables;
 use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
 use turso_pg_parser::translator::{
     create_table_if_not_exists_name, execution_takes_snapshot, frontend_stmt, is_drop_matview,
-    is_information_schema_view, is_tx_exit_stmt, lock_table_names, set_transaction_access_mode,
-    unnamed_index_name, unqualified_create_table_name_location, FrontendStmt, NameUse,
-    PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt,
-    PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PgTruncateStmt,
-    PostgreSQLTranslator, SerialSequence, TranslateResult,
+    is_information_schema_view, is_tx_exit_stmt, lock_table_names, relation_created_without_schema,
+    set_transaction_access_mode, unnamed_index_name, unqualified_create_table_name_location,
+    FrontendStmt, NameUse, PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt,
+    PgDropSchemaStmt, PgGrantStmt, PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue,
+    PgShowStmt, PgTruncateStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
 };
 use turso_pg_parser::type_stmt::PgTypeStmt;
 use turso_pg_parser::ParseError;
@@ -616,6 +616,7 @@ fn translate_parsed<'a>(
         )));
     }
 
+    reject_new_relation_in_catalog(&pg_conn.conn, &parse_result)?;
     let rewritten_sql = if let Some((location, schema)) =
         create_table_schema_from_search_path(pg_conn, &parse_result)?
     {
@@ -768,7 +769,7 @@ fn translate_parsed<'a>(
     }
     let sql = write_out_serial_columns(&pg_conn.conn, sql, &translated.serial_sequences)?;
     reject_catalog_dml(&pg_conn.conn, translated.cmd.stmt())?;
-    reject_catalog_ddl(translated.cmd.stmt())?;
+    reject_catalog_ddl(&pg_conn.conn, translated.cmd.stmt())?;
     match translated.cmd.stmt() {
         ast::Stmt::DropView { view_name, .. } => {
             let expected_kind = if is_drop_matview(&parse_result) {
@@ -2447,6 +2448,27 @@ fn information_schema_view_error(name: &str) -> LimboError {
     )
 }
 
+/// Refuses a statement that creates a table or sequence without naming a schema when pg_catalog
+/// is the first schema of the search path, as PostgreSQL does.
+// FIXME(pg-catalog): PostgreSQL also refuses `CREATE TABLE pg_catalog.x (a int)`. tursopg makes
+// the table.
+fn reject_new_relation_in_catalog(
+    conn: &Connection,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> Result<()> {
+    let Some(name) = relation_created_without_schema(parse_result) else {
+        return Ok(());
+    };
+    if current_schema(conn).as_deref() != Some("pg_catalog") {
+        return Ok(());
+    }
+    Err(sqlstate_error(
+        ERRCODE_INSUFFICIENT_PRIVILEGE,
+        format!("permission denied to create \"pg_catalog.{name}\""),
+        None,
+    ))
+}
+
 // FIXME(pg-engine-errors): parses the missing schema from the error text. A typed
 // `Refusal::MissingNamespace { name }` replaces this.
 /// The schema that a CREATE TABLE statement naming its table without a
@@ -2466,7 +2488,7 @@ fn create_table_schema_from_search_path(
 
 /// PostgreSQL's error for a statement that creates an object without naming
 /// a schema, when the search path has no schema to create it in.
-fn no_schema_to_create_in() -> LimboError {
+pub(crate) fn no_schema_to_create_in() -> LimboError {
     sqlstate_error(
         ERRCODE_INVALID_SCHEMA_NAME,
         "no schema has been selected to create in",
@@ -2661,15 +2683,11 @@ fn database_of(conn: &Connection, namespace: &Qualifier) -> String {
         .expect("the database of a namespace has a name")
 }
 
-/// The first schema of `search_path` that exists, which is what PostgreSQL's
-/// current_schema() returns. None when no schema of `search_path` exists.
-/// The default search_path, "$user", public, gives public, since there is no
-/// schema named after a user.
+/// PostgreSQL's current_schema(): the first schema of `search_path` that exists, or None when
+/// none exists. The default search_path, "$user", public, gives public, since there is no schema
+/// named after a user.
 pub(crate) fn current_schema(conn: &Connection) -> Option<String> {
-    conn.search_order()
-        .into_iter()
-        .next()
-        .map(|namespace| namespace.name)
+    current_schemas(conn, false).into_iter().next()
 }
 
 pub(crate) fn current_schemas(conn: &Connection, include_implicit: bool) -> Vec<String> {
@@ -2691,20 +2709,42 @@ pub(crate) fn current_schemas(conn: &Connection, include_implicit: bool) -> Vec<
     schemas
 }
 
+/// Whether `name`, a relation name written without a schema, names a relation of pg_catalog.
+/// Example: with `search_path = s, pg_catalog` and a table `s.pg_class`, `pg_class` names
+/// `s.pg_class`.
+// FIXME(pg-search-path): this is core's lookup of a relation, for the checks that run before
+// core looks up the name. Checks at core's lookup of the relation replace this.
+pub(crate) fn finds_catalog_relation(conn: &Connection, name: &str) -> bool {
+    let schema = conn.current_schema();
+    catalog::is_catalog_relation_name(name)
+        && !conn
+            .search_order_with_catalog()
+            .into_iter()
+            .take_while(|namespace| !namespace.id.is_root())
+            .any(|namespace| schema.relation_kind(namespace.id, name).is_some())
+}
+
 /// Refuses INSERT, UPDATE or DELETE on a catalog table (no privilege) or view (55000).
 fn reject_catalog_dml(conn: &Arc<Connection>, stmt: &ast::Stmt) -> Result<()> {
-    let table_name = match stmt {
-        ast::Stmt::Insert { tbl_name, .. } => Some(tbl_name.name.as_str()),
-        ast::Stmt::Delete { tbl_name, .. } => Some(tbl_name.name.as_str()),
-        ast::Stmt::Update(update) => Some(update.tbl_name.name.as_str()),
+    let table = match stmt {
+        ast::Stmt::Insert { tbl_name, .. } => Some(tbl_name),
+        ast::Stmt::Delete { tbl_name, .. } => Some(tbl_name),
+        ast::Stmt::Update(update) => Some(&update.tbl_name),
         _ => None,
     };
 
-    let Some(table_name) = table_name else {
+    let Some(table) = table else {
         return Ok(());
     };
-
-    if !catalog::is_catalog_table_name(table_name) {
+    let table_name = table.name.as_str();
+    let names_catalog = match &table.namespace {
+        // The parser writes pg_catalog as `main`.
+        Some(namespace) => {
+            namespace.as_str() == "main" && catalog::is_catalog_table_name(table_name)
+        }
+        None => finds_catalog_relation(conn, table_name),
+    };
+    if !names_catalog {
         return Ok(());
     }
 
@@ -2736,7 +2776,7 @@ fn reject_catalog_dml(conn: &Arc<Connection>, stmt: &ast::Stmt) -> Result<()> {
 /// Refuses a statement that changes the definition of a catalog table, as
 /// PostgreSQL does. A table of the same name in a schema of the user's is
 /// not a catalog table.
-fn reject_catalog_ddl(stmt: &ast::Stmt) -> Result<()> {
+fn reject_catalog_ddl(conn: &Connection, stmt: &ast::Stmt) -> Result<()> {
     let (schema, table_name) = match stmt {
         ast::Stmt::AlterTable(ast::AlterTable { name, .. }) => {
             (name.namespace.as_ref(), &name.name)
@@ -2750,11 +2790,12 @@ fn reject_catalog_ddl(stmt: &ast::Stmt) -> Result<()> {
         _ => return Ok(()),
     };
     let table_name = table_name.as_str();
-    let is_in_catalog_schema = schema.is_none_or(|schema| schema.as_str() == "main");
-    if !is_in_catalog_schema
-        || !catalog::is_catalog_table_name(table_name)
-        || catalog::is_catalog_view_name(table_name)
-    {
+    let names_catalog = match schema {
+        // The parser writes pg_catalog as `main`.
+        Some(schema) => schema.as_str() == "main" && catalog::is_catalog_table_name(table_name),
+        None => finds_catalog_relation(conn, table_name),
+    };
+    if !names_catalog || catalog::is_catalog_view_name(table_name) {
         return Ok(());
     }
     Err(sqlstate_error(
@@ -3248,14 +3289,6 @@ pub(crate) fn set_search_path(
 ) -> Result<String> {
     let mut path = parse_search_path(value.unwrap_or(DEFAULT_SEARCH_PATH))?;
     path.retain(|name| name != "$user" && !is_core_database_name(name));
-    // FIXME(pg-search-path): PostgreSQL accepts `SET search_path = public, pg_catalog` and
-    // then searches public first. Lookups here always search pg_catalog first, so this fails
-    // with 0A000. A search order that keeps pg_catalog's place replaces this refusal.
-    if path.iter().skip(1).any(|name| name == "pg_catalog") {
-        return Err(crate::error::not_supported(
-            "a search_path that names pg_catalog after another schema",
-        ));
-    }
     session_state(conn)?.mutate(conn, |settings| {
         settings.set_search_path(Some(path.clone()), scope);
         settings.set(SEARCH_PATH_SETTING, value.map(str::to_owned), scope);

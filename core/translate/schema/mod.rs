@@ -683,7 +683,7 @@ fn validate(
             resolver.dialect.foreign_key_column_count_check(),
             crate::schema::ColumnTyping {
                 typer: resolver.typer_if_any(),
-                search_order: resolver.search_order(),
+                search_order: resolver.search_order_with_catalog(),
                 usage_role: resolver.usage_role(),
             },
         )?;
@@ -1401,7 +1401,7 @@ fn emit_ctas_insert(
         ForeignKeyColumnCountCheck::WhenParsed,
         crate::schema::ColumnTyping {
             typer: resolver.catalog.typer_if_any(),
-            search_order: resolver.catalog.search_order(),
+            search_order: resolver.catalog.search_order_with_catalog(),
             usage_role: resolver.catalog.usage_role(),
         },
     )?);
@@ -1702,7 +1702,7 @@ pub(super) fn translate_create_table(
         resolver.catalog.dialect.foreign_key_column_count_check(),
         crate::schema::ColumnTyping {
             typer: resolver.catalog.typer_if_any(),
-            search_order: resolver.catalog.search_order(),
+            search_order: resolver.catalog.search_order_with_catalog(),
             usage_role: resolver.catalog.usage_role(),
         },
     )?;

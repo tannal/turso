@@ -192,7 +192,7 @@ impl PostgreSQLTranslator {
             .filter(|a| !a.aliasname.is_empty())
             .map(|a| exact_name(&a.aliasname));
         let schema = if range_var.schemaname.is_empty() {
-            (self.tables_are_catalogs || is_catalog_table_name(name.as_str())).then_some("main")
+            self.tables_are_catalogs.then_some("main")
         } else {
             Some(schema_qualifier(&range_var.schemaname)?)
         };
@@ -7445,6 +7445,21 @@ pub fn unqualified_create_table_name_location(parse_result: &ParseResult) -> Opt
     Some(relation.location as usize)
 }
 
+/// The name of the table or sequence that a CREATE TABLE, CREATE TABLE AS or CREATE SEQUENCE
+/// statement creates, when the statement writes it without a schema. None for a temporary one.
+pub fn relation_created_without_schema(parse_result: &ParseResult) -> Option<&str> {
+    use pg_query::NodeRef;
+
+    let relation = match parse_result.protobuf.nodes().first()?.0 {
+        NodeRef::CreateStmt(create) => create.relation.as_ref()?,
+        NodeRef::CreateTableAsStmt(create) => create.into.as_ref()?.rel.as_ref()?,
+        NodeRef::CreateSeqStmt(create) => create.sequence.as_ref()?,
+        _ => return None,
+    };
+    (relation.schemaname.is_empty() && relation.relpersistence != "t")
+        .then_some(relation.relname.as_str())
+}
+
 /// The name that the translation gives the table of a CREATE TABLE IF NOT
 /// EXISTS statement, for core to say whether the statement does nothing.
 /// None for other statements, for CREATE TEMPORARY TABLE, which the
@@ -13275,7 +13290,7 @@ mod tests {
                 "GRANT SELECT ON pg_class, pg_catalog.pg_roles, information_schema.schemata TO r"
             ),
             vec![
-                "main.pg_class",
+                "pg_class",
                 "main.pg_roles",
                 "main.pg_information_schema_schemata"
             ]

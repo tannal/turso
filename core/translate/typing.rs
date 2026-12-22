@@ -27,7 +27,11 @@ impl TyperHandle {
     pub(crate) fn start(catalog: &crate::translate::catalog::CatalogContext<'_>) -> Self {
         Self(catalog.typer_if_any().map(|typer| {
             let clock = StatementClock::none();
-            let typer = typer.statement_typer(catalog.search_order(), catalog.usage_role(), &clock);
+            let typer = typer.statement_typer(
+                catalog.search_order_with_catalog(),
+                catalog.usage_role(),
+                &clock,
+            );
             Rc::new(StatementTypingState::new(typer, clock))
         }))
     }

@@ -511,6 +511,18 @@ pub trait Dialect: Send + Sync + 'static {
     /// a name that looks like a mangled name is an ordinary name.
     fn supports_namespaces(&self) -> bool;
 
+    /// The name that a search path gives the namespace of the dialect's own catalog, whose
+    /// objects are in the root namespace of the main database. A search path that does not
+    /// name it searches it first. None when the dialect has no such namespace.
+    /// Example: in PostgreSQL, with `SET search_path = s, pg_catalog`, the name `pg_class`
+    /// finds `s.pg_class` before `pg_catalog.pg_class`.
+    fn catalog_namespace_name(&self) -> Option<&'static str>;
+
+    /// Whether `name` is a relation of the namespace that
+    /// [Dialect::catalog_namespace_name] names. The engine's tables of the root namespace,
+    /// such as `json_each`, are not, and are found after the search path.
+    fn is_catalog_relation(&self, name: &str) -> bool;
+
     /// Where the dialect stores the objects of a database. SQLite stores them
     /// as rows of `sqlite_schema`, with [`SqliteCatalog`].
     fn catalog(&self) -> &dyn Catalog;

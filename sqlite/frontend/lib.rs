@@ -272,6 +272,14 @@ impl Dialect for SqliteDialect {
         false
     }
 
+    fn catalog_namespace_name(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn is_catalog_relation(&self, _name: &str) -> bool {
+        false
+    }
+
     fn catalog(&self) -> &dyn Catalog {
         &SqliteCatalog
     }
