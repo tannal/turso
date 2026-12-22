@@ -2441,11 +2441,12 @@ fn bind_typed_named_window(
 }
 
 /// Binds, types and completes the PARTITION BY and the ORDER BY keys of a
-/// window, as the keys of a sort.
+/// window, as the keys of a sort. Removes a key that repeats an earlier key of its list, as
+/// PostgreSQL does, so that `ORDER BY a, a RANGE 1 PRECEDING` has the one key that RANGE needs.
 fn bind_typed_window_keys(
     binding: &mut NameBinding<'_, '_, '_>,
-    partition_by: &mut [Expr],
-    order_by: &mut [(Expr, ast::SortOrder, Option<ast::NullsOrder>)],
+    partition_by: &mut Vec<Expr>,
+    order_by: &mut Vec<(Expr, ast::SortOrder, Option<ast::NullsOrder>)>,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
     typing: &StatementTypingState,
@@ -2462,7 +2463,21 @@ fn bind_typed_window_keys(
         )?;
         inline_calls_of_window_part(binding, key)?;
     }
+    remove_repeated_keys(partition_by, |key| key);
+    remove_repeated_keys(order_by, |(key, _, _)| key);
     Ok(())
+}
+
+/// Removes each item of `list` whose `key` is equal to the key of an earlier item. The first item
+/// decides the order: `ORDER BY a, a DESC` sorts by a ascending.
+fn remove_repeated_keys<T>(list: &mut Vec<T>, key: impl Fn(&T) -> &Expr) {
+    let mut kept: Vec<T> = Vec::with_capacity(list.len());
+    for item in list.drain(..) {
+        if !kept.iter().any(|earlier| key(earlier) == key(&item)) {
+            kept.push(item);
+        }
+    }
+    *list = kept;
 }
 
 /// Binds and types a frame's offsets, then lets the typer check the frame and cast the offsets

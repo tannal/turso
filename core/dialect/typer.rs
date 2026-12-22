@@ -242,7 +242,8 @@ pub trait StatementTyper {
     /// and `OVER (nosuch)` with 42704.
     fn window_definition(&self, definition: &WindowDefinition<'_>) -> Result<()>;
 
-    /// Checks a window frame and casts its offsets. `order_by` are the window's ORDER BY keys.
+    /// Checks a window frame and casts its offsets. `order_by` are the window's ORDER BY keys,
+    /// without repeated keys.
     /// Example: `RANGE BETWEEN 1 PRECEDING AND CURRENT ROW` needs exactly one ORDER BY key,
     /// and with an int4 key the offset 1 is cast for in_range(int4, int4, int4, bool, bool).
     fn window_frame(

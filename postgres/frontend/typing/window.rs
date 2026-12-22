@@ -101,11 +101,9 @@ impl StatementTyperState {
         let has_offset = std::iter::once(&frame.start)
             .chain(frame.end.as_ref())
             .any(|bound| matches!(bound, FrameBound::Preceding(_) | FrameBound::Following(_)));
-        // RANGE with an offset needs exactly one ORDER BY column. A key written twice counts
-        // once: `ORDER BY a, a RANGE 1 PRECEDING` works.
         let mut range_family = None;
         if frame.mode == FrameMode::Range && has_offset {
-            let [key] = distinct_keys(order_by)[..] else {
+            let [key] = order_by else {
                 return Err(Report::new(
                     errcodes::ERRCODE_WINDOWING_ERROR,
                     "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column",
@@ -247,15 +245,4 @@ impl ParseState<'_> {
             }
         }
     }
-}
-
-/// Returns `order_by` without the keys that repeat an earlier key.
-fn distinct_keys<'a>(order_by: &[&'a Expr]) -> Vec<&'a Expr> {
-    let mut keys: Vec<&Expr> = Vec::new();
-    for key in order_by {
-        if !keys.contains(key) {
-            keys.push(key);
-        }
-    }
-    keys
 }

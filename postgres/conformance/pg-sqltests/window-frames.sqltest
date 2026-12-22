@@ -559,3 +559,22 @@ expect {
 expect @tursopg error {
     a subquery in an offset of a window frame is not supported
 }
+
+@setup rows
+test window-range-offset-over-a-repeated-order-by-key {
+    SELECT a, sum(k) OVER (ORDER BY a, a RANGE 1 PRECEDING), count(*) OVER (ORDER BY a, a DESC RANGE 1 PRECEDING) FROM fr WHERE g = 1 ORDER BY a;
+}
+expect {
+    1|10|1
+    2|50|3
+    2|50|3
+}
+
+@setup rows
+test window-range-offset-with-two-different-order-by-keys {
+    SELECT sum(a) OVER (ORDER BY a, b RANGE 1 PRECEDING) FROM fr;
+}
+@sqlstate 42P20
+expect error {
+    RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column
+}
