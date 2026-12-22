@@ -258,7 +258,7 @@ pub(super) fn bind_insert_statement(
     // A WITH clause of the source puts its CTEs on top of them, as SQLite's
     // sqlite3WithPush does, so a CTE of the source can hide one of the INSERT.
     let cte_scope = with
-        .map(|with| CteScope::new(with, None, &[], binder))
+        .map(|with| CteScope::new(with, None, &[], resolver, binder))
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
@@ -2073,11 +2073,12 @@ fn emit_notnulls(
                 target_pc: ctx.loop_labels.row_done,
             });
         } else {
-            let all_regs: smallvec::SmallVec<[usize; 2]> = insertion
-                .row_registers()
-                .filter(|(column, _)| !column.is_virtual_generated())
-                .map(|(_, reg)| reg)
-                .collect();
+            let all_regs = ConstraintInfo::violation_regs(
+                insertion
+                    .row_registers()
+                    .filter(|(column, _)| !column.is_virtual_generated())
+                    .map(|(_, reg)| reg),
+            );
             let mut constraint_info = ConstraintInfo {
                 kind: crate::ConstraintKind::NotNull,
                 constraint_name: None,
