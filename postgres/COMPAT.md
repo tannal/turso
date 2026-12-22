@@ -356,7 +356,7 @@ a call that no row takes fails with 42883 while the call is analyzed
 `concat_ws(uuid_column, 'x')`, `format(jsonb_column, 1)`), and so does a call
 of a function of SQLite that PostgreSQL does not have, such as `hex`, `instr`
 or `typeof`. A function of `pg_proc` that tursopg cannot run, such as
-`any_value`, `percentile_cont`, `percentile_disc` or `mode`, fails with 0A000.
+`percentile_cont`, `percentile_disc` or `mode`, fails with 0A000.
 `GREATEST` and `LEAST` are not calls of a function, and `max(a, b)` fails with 42883.
 
 Type mapping: serial, smallserial and bigserial (and serial2/4/8) become
@@ -495,7 +495,7 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| ANY_VALUE aggregate | ❌ Not supported | |
+| ANY_VALUE aggregate | ✅ Supported | |
 | DISTINCT ON | 🟡 Partial | Rejected: a volatile function such as `nextval()` or `random()` in the select list; in a query with aggregates, an expression that reads a column outside GROUP BY (PostgreSQL accepts a column that depends on a grouped primary key); an aggregate that appears only in a DISTINCT ON expression; an expression computed on an aggregate when there is no GROUP BY |
 | FETCH FIRST .. WITH TIES | ❌ Not supported | `FETCH FIRST n ROWS ONLY` works (lowered to LIMIT); WITH TIES rejected |
 | GROUPING SETS, CUBE and ROLLUP support | ❌ Not supported | Translation error |
