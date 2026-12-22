@@ -1781,7 +1781,17 @@ fn bind_typed_call(
                 // calls.
                 return Ok(());
             }
-            wrap_as_inlinable_call(binding, expr, written_with_schema, scope, resolver, typing)
+            wrap_as_inlinable_call(binding, expr, written_with_schema, scope, resolver, typing)?;
+            // The calls in the body of an inlinable call are counted when the body is bound.
+            if let Expr::Typed(node) = expr {
+                if matches!(**node, ast::Typed::Func { .. })
+                    && typed_node_volatility(node, resolver.catalog.typer())
+                        == crate::dialect::FunctionVolatility::Volatile
+                {
+                    typing.count_volatile_call();
+                }
+            }
+            Ok(())
         }
         crate::dialect::CallKind::Aggregate => {
             assert!(
@@ -3561,6 +3571,7 @@ fn bind_subquery(
     } else {
         crate::translate::plan::QueryDestination::Unset
     };
+    let volatile_calls_before = resolver.typing.volatile_calls();
     let plan = crate::translate::select::bind_select_arms(
         select.body.select,
         select.body.compounds,
@@ -3580,7 +3591,9 @@ fn bind_subquery(
         crate::dialect::ResultListUse::Query,
     )?;
     let column_count = plan.select_result_columns().len();
-    resolver.typing.set_subquery_columns(subquery_id, &plan);
+    resolver
+        .typing
+        .set_subquery_columns(subquery_id, &plan, volatile_calls_before);
     let query_type = if is_exists {
         SubqueryType::Exists { result_reg: 0 }
     } else if is_array {
