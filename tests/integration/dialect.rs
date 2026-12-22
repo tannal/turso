@@ -2525,7 +2525,8 @@ mod typing {
                     let values: Vec<Value> = values.into_iter().cloned().collect();
                     Ok(encode_array(element, &values))
                 }
-                NodeOp::Row { ty } => {
+                NodeOp::Row { ty, ref colnames } => {
+                    assert_eq!(*colnames, None);
                     count_call(&self.calls, "row");
                     assert_eq!(site.result.ty.id, ty);
                     let fields: Vec<Value> = values
@@ -3147,7 +3148,7 @@ mod typing {
                             element,
                             multidims,
                         } => element_type(ty) == Some(element) && !multidims,
-                        NodeOp::Row { ty } => ty == RECORD,
+                        NodeOp::Row { ty, .. } => ty == RECORD,
                         NodeOp::RowNullTest { .. } | NodeOp::LimitOffsetCheck { .. } => true,
                         NodeOp::SqlValue { function, .. } => {
                             function == ast::SqlValueFunction::CurrentDate
@@ -3819,14 +3820,16 @@ mod typing {
                     // The row of each table has the type record.
                     ast::Unresolved::WholeRow {
                         table,
-                        stored: _stored,
+                        source: _source,
                         row_id,
                         fields,
+                        colnames: _colnames,
                     } => {
                         *node = typed(Typed::WholeRow {
                             table,
                             row_id,
                             fields,
+                            colnames: None,
                             ty: RECORD,
                         });
                     }
@@ -6381,7 +6384,7 @@ fn typer_reads_the_row_of_a_table() {
     assert_not_supported(
         &conn,
         "SELECT CAST(s AS TEXT) FROM t LEFT JOIN (SELECT a, c FROM u) AS s ON t.a = s.a",
-        "the row of a table without a row id that an outer join can leave out",
+        "the row of a subquery that an outer join can leave out is not supported",
     );
     // A result column that is the row of a table has the name of the table in the query.
     for (sql, name) in [("SELECT t FROM t", "t"), ("SELECT x FROM t AS x", "x")] {

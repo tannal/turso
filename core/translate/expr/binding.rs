@@ -18,6 +18,7 @@ use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
 use crate::translate::typing::{is_typed_node, StatementTypingState};
 use crate::util::dequote;
+use crate::vtab::VirtualTableType;
 use crate::AggregateClause;
 
 /// What the names of one clause of a SELECT can name besides the tables of the
@@ -2904,6 +2905,7 @@ fn whole_row(
     // Each field is the column of this table, also when JOIN USING merges the column with one of
     // another table. Example: `t` of `t FULL JOIN u USING (a)` has `t.a`, not `a`.
     let mut fields = Vec::new();
+    let mut colnames = Vec::new();
     let mut read_columns = Vec::new();
     for (index, column) in table.columns().iter().enumerate() {
         if column.hidden() {
@@ -2916,10 +2918,15 @@ fn whole_row(
             column: index,
             is_rowid_alias: column.is_rowid_alias(),
         });
+        colnames.push(table.column_name_in_query(index).to_string());
         read_columns.push(index);
     }
-    let stored = stored_table(table, namespace);
-    let has_rowid = table.btree().is_some_and(|table| table.has_rowid);
+    let source = row_source(table, namespace);
+    let has_rowid = match table {
+        Table::BTree(table) => table.has_rowid,
+        Table::Virtual(_) => true,
+        Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => false,
+    };
     for index in read_columns {
         tables.mark_column_used(table_id, index);
     }
@@ -2935,9 +2942,10 @@ fn whole_row(
     Ok(Some(Expr::Unresolved(Box::new(
         ast::Unresolved::WholeRow {
             table: table_id,
-            stored,
+            source,
             row_id,
             fields,
+            colnames,
         },
     ))))
 }
@@ -2983,15 +2991,23 @@ fn has_name_in_query(identifier: &str, table: &Table, name: &str) -> bool {
         })
 }
 
-/// `table` of `namespace` as a table that a database stores, or None.
-fn stored_table(table: &Table, namespace: NamespaceRef) -> Option<ast::StoredTable> {
+/// What `table` reads. `namespace` is the namespace of a table that a database stores.
+fn row_source(table: &Table, namespace: NamespaceRef) -> ast::RowSource {
     match table {
-        Table::BTree(btree) => Some(ast::StoredTable {
+        Table::BTree(btree) => ast::RowSource::Stored(ast::StoredTable {
             database: namespace.database_id,
             namespace: namespace.id.as_u32(),
             name: btree.name.as_str().to_string(),
         }),
-        Table::Virtual(_) | Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => None,
+        Table::Virtual(table) => match &table.vtab_type {
+            VirtualTableType::Function(scan) if scan.ordinality => ast::RowSource::Query,
+            VirtualTableType::Function(scan) => ast::RowSource::Function(scan.site.result.ty.id),
+            VirtualTableType::Pragma(_)
+            | VirtualTableType::External(_)
+            | VirtualTableType::Internal(_) => ast::RowSource::Other,
+        },
+        Table::FromClauseSubquery(subquery) if subquery.is_view => ast::RowSource::Other,
+        Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => ast::RowSource::Query,
     }
 }
 

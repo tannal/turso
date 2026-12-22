@@ -489,7 +489,10 @@ pub(super) fn translate_typed_node(
         ast::Typed::Row { args, ty, .. } => translate_node_call(
             program,
             referenced_tables,
-            NodeOp::Row { ty: *ty },
+            NodeOp::Row {
+                ty: *ty,
+                colnames: None,
+            },
             args.iter(),
             typed.value_type(boolean),
             target_register,
@@ -499,18 +502,21 @@ pub(super) fn translate_typed_node(
             table,
             row_id,
             fields,
+            colnames,
             ty,
         } => {
             let tables = referenced_tables.expect("a whole row reads a table of the query");
             let done = program.allocate_label();
             if tables.outer_join_may_null_extend(*table) {
                 // The row id is NULL exactly when an outer join left the row out.
-                // FIXME(pg-composite): PostgreSQL gives a NULL row for any relation that an outer
-                // join left out, also a subquery in FROM, which has no row id. A mark of such a
-                // row that a sorter row keeps too replaces this refusal.
+                // FIXME(pg-composite): PostgreSQL gives a NULL row for a subquery that an outer
+                // join left out too. A subquery has no row id: the join sets its columns to NULL,
+                // and a row of NULLs that the subquery returned looks the same. A column of the
+                // subquery that is never NULL replaces this refusal. Example:
+                // `SELECT to_json(s) FROM t LEFT JOIN (SELECT 1 AS a) s ON t.a = s.a`.
                 let Some(row_id) = row_id else {
                     return Err(LimboError::NotSupported(
-                        "the row of a table without a row id that an outer join can leave out"
+                        "the row of a subquery that an outer join can leave out is not supported"
                             .to_string(),
                     ));
                 };
@@ -529,7 +535,10 @@ pub(super) fn translate_typed_node(
             translate_node_call(
                 program,
                 referenced_tables,
-                NodeOp::Row { ty: *ty },
+                NodeOp::Row {
+                    ty: *ty,
+                    colnames: colnames.clone(),
+                },
                 fields.iter(),
                 typed.value_type(boolean),
                 target_register,

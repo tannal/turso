@@ -385,14 +385,17 @@ pub enum Unresolved {
     /// The row of table `table` of the query as one value: `t` or `t.*` in `SELECT to_json(t) FROM t`.
     /// No parser writes it. Name binding writes it when the dialect accepts the name
     /// (`DialectChecks::check_whole_row_reference`).
-    /// - `stored`: the table that `table` reads. None for a subquery, a CTE or a virtual table.
+    /// - `source`: what `table` reads.
     /// - `row_id`: the bound row id of the table, when it has one.
     /// - `fields`: the bound columns, in the order of `SELECT t.*`.
+    /// - `colnames`: the name of each field in the query. Two fields can have one name, as in
+    ///   `SELECT to_json(s) FROM (SELECT 1 AS a, 2 AS a) s`.
     WholeRow {
         table: TableInternalId,
-        stored: Option<StoredTable>,
+        source: RowSource,
         row_id: Option<Expr>,
         fields: Vec<Expr>,
+        colnames: Vec<String>,
     },
     /// A bit-string constant: `B'0101'` is `b0101` and `X'1F'` is `x1F`.
     BitString(String),
@@ -411,6 +414,20 @@ pub enum Unresolved {
     /// A call in SQL's own syntax, such as `EXTRACT(f FROM x)`. It wraps the plain call. The typed
     /// node gets [CoercionForm::SqlSyntax], so that a printer writes the syntax again.
     SqlSyntaxCall(Expr),
+}
+
+/// What a table of the query reads, for the row of the table ([Unresolved::WholeRow]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum RowSource {
+    Stored(StoredTable),
+    /// One function call, with the type that the call returns. Example:
+    /// `generate_series(1, 3) AS g(n)`.
+    Function(TypeId),
+    /// A subquery, a CTE, VALUES or a function WITH ORDINALITY: no catalog has a type of its rows.
+    Query,
+    /// A view, or a virtual table that is not a function call.
+    Other,
 }
 
 /// A table that a database stores.
@@ -599,10 +616,13 @@ pub enum Typed {
     /// The row of table `table` of the query as one value of type `ty` (a Var with attribute
     /// number 0). The value is the row of `fields`. It is NULL when an outer join left the row
     /// out, which the engine sees as a NULL `row_id`.
+    /// - `colnames`: the names of the fields when `ty` does not have them, as PostgreSQL's
+    ///   `record` does not.
     WholeRow {
         table: TableInternalId,
         row_id: Option<Expr>,
         fields: Vec<Expr>,
+        colnames: Option<Vec<String>>,
         ty: TypeId,
     },
     /// `COALESCE(args)` (CoalesceExpr). The arguments have type `ty`.
@@ -1091,15 +1111,23 @@ impl Typed {
                     table: r1,
                     row_id: i1,
                     fields: f1,
+                    colnames: n1,
                     ty: t1,
                 },
                 WholeRow {
                     table: r2,
                     row_id: i2,
                     fields: f2,
+                    colnames: n2,
                     ty: t2,
                 },
-            ) => r1 == r2 && i1.is_some() == i2.is_some() && f1.len() == f2.len() && t1 == t2,
+            ) => {
+                r1 == r2
+                    && i1.is_some() == i2.is_some()
+                    && f1.len() == f2.len()
+                    && n1 == n2
+                    && t1 == t2
+            }
             (
                 Coalesce {
                     ty: t1,
@@ -1641,9 +1669,10 @@ mod tests {
             (
                 Unresolved::WholeRow {
                     table: TableInternalId::from(0),
-                    stored: None,
+                    source: RowSource::Query,
                     row_id: Some(m(1)),
                     fields: vec![m(2), m(3)],
+                    colnames: vec!["a".into(), "b".into()],
                 },
                 3,
             ),

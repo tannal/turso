@@ -230,10 +230,11 @@ impl ParseState<'_> {
             }
             Unresolved::WholeRow {
                 table,
-                stored,
+                source,
                 row_id,
                 fields,
-            } => self.transform_whole_row_ref(table, stored, row_id, fields),
+                colnames,
+            } => self.transform_whole_row_ref(table, source, row_id, fields, colnames),
             Unresolved::BitString(text) => self.make_bit_string_const(&text),
             Unresolved::SqlValueFunction {
                 function,
@@ -259,27 +260,46 @@ impl ParseState<'_> {
     }
 
     /// `transformWholeRowRef` with `makeWholeRowVar`: the row of table `table` of the query as
-    /// one value of the row type of the table. Example: `t` in `SELECT to_json(t) FROM t`.
-    /// - `stored`: the table that the engine stores for `table`.
+    /// one value. Example: `t` in `SELECT to_json(t) FROM t`.
+    /// - `source`: what `table` reads, which decides the type of the row.
     /// - `fields`: the columns of the table.
+    /// - `colnames`: the names of the columns in the query (`eref->colnames`).
     fn transform_whole_row_ref(
         &mut self,
         table: ast::TableInternalId,
-        stored: Option<ast::StoredTable>,
+        source: ast::RowSource,
         row_id: Option<Expr>,
-        fields: Vec<Expr>,
+        mut fields: Vec<Expr>,
+        colnames: Vec<String>,
     ) -> Result<Expr> {
-        // FIXME(pg-composite): makeWholeRowVar gives the row of a subquery, a join, VALUES and a
-        // CTE the type record, whose fields a registry of record types holds
-        // (assign_record_type_typmod). The typer has no such registry. The row of a catalog has
-        // the row type of the catalog, and the engine reads a catalog as a table with other
-        // columns. A registry of record types, and catalogs with the columns of pg_attribute,
-        // replace this refusal. Example: `SELECT s FROM (SELECT 1 AS a) s`.
-        let Some(stored) = stored else {
-            return Err(Report::unsupported(
-                "a reference to the row of a FROM item that is not a table of a user is not supported",
-            )
-            .into());
+        let stored = match source {
+            ast::RowSource::Stored(stored) => stored,
+            // The value of a function that returns no row type is the value of its one column.
+            ast::RowSource::Function(function_type) if !type_is_rowtype(self, function_type.0)? => {
+                assert_eq!(fields.len(), 1, "a function gives a scalar in one column");
+                return Ok(fields.remove(0));
+            }
+            ast::RowSource::Function(TypeId(RECORDOID)) | ast::RowSource::Query => {
+                return Ok(typed(Typed::WholeRow {
+                    table,
+                    row_id,
+                    fields,
+                    colnames: Some(colnames),
+                    ty: TypeId(RECORDOID),
+                }));
+            }
+            // FIXME(pg-composite): makeWholeRowVar gives the row of a view, a catalog and a
+            // function with a named row type that type.
+            // The session has the columns of the row type of a table only
+            // (CatalogLookup::relation_attributes), and the engine reads a catalog as a table
+            // with other columns. A catalog with the pg_attribute rows of each relation replaces
+            // this refusal. Example: `SELECT to_json(n) FROM pg_namespace n`.
+            ast::RowSource::Function(_) | ast::RowSource::Other => {
+                return Err(Report::unsupported(
+                    "a reference to the row of a view or a catalog is not supported",
+                )
+                .into());
+            }
         };
         // FIXME(pg-composite): PostgreSQL accepts the row of the table in a CHECK constraint or
         // an index expression. The printer of stored expressions writes no whole-row Var
@@ -311,6 +331,7 @@ impl ParseState<'_> {
             table,
             row_id,
             fields,
+            colnames: None,
             ty: TypeId(reltype),
         }))
     }
