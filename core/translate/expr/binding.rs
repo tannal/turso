@@ -1643,14 +1643,14 @@ fn plan_is_volatile(plan: &crate::translate::plan::Plan, resolver: &Resolver<'_>
     Ok(false)
 }
 
-/// [plan_is_volatile] for one SELECT. The pattern names each field of the plan, so that a new
-/// field must be added here.
+/// [plan_is_volatile] for one SELECT. The patterns name each field of the plan and of its tables,
+/// so that a new field must be added here.
 fn select_is_volatile(
     select: &crate::translate::plan::SelectPlan,
     resolver: &Resolver<'_>,
 ) -> Result<bool> {
     use crate::schema::Table;
-    use crate::translate::plan::{Operation, Scan, SelectPlan};
+    use crate::translate::plan::{JoinedTable, Operation, Scan, SelectPlan};
     let SelectPlan {
         table_references,
         join_order: _join_order,
@@ -1695,12 +1695,36 @@ fn select_is_volatile(
         exprs.extend(bound_clauses.distinct_on_and_window_exprs());
     }
     exprs.extend(window.iter().flat_map(|window| window.exprs()));
-    for table in table_references.joined_tables() {
-        if let Operation::Scan(Scan::VirtualTable { constraints, .. }) = &table.op {
+    for joined_table in table_references.joined_tables() {
+        let JoinedTable {
+            op,
+            unmatched_right_rows_plan: _unmatched_right_rows_plan,
+            table,
+            identifier: _identifier,
+            has_alias: _has_alias,
+            internal_id: _internal_id,
+            // The ON condition is in `where_clause`.
+            join_info: _join_info,
+            col_used_mask: _col_used_mask,
+            column_use_counts: _column_use_counts,
+            // Copies of expressions that are in the clauses above.
+            expression_index_usages: _expression_index_usages,
+            namespace: _namespace,
+            indexed: _indexed,
+            plan_estimate: _plan_estimate,
+            row_filter,
+            permissions: _permissions,
+        } = joined_table;
+        if let Operation::Scan(Scan::VirtualTable { constraints, .. }) = op {
             // The arguments of a function in FROM.
             exprs.extend(constraints);
         }
-        if let Table::FromClauseSubquery(subquery) = &table.table {
+        if let Some(filter) = row_filter {
+            if crate::translate::row_security::filter_is_volatile(filter, resolver)? {
+                return Ok(true);
+            }
+        }
+        if let Table::FromClauseSubquery(subquery) = table {
             if plan_is_volatile(&subquery.plan, resolver)? {
                 return Ok(true);
             }

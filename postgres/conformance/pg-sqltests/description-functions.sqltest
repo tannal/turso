@@ -615,3 +615,50 @@ expect {
     the table|1
     |1
 }
+
+# The row policy of a table that the argument reads calls nextval.
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-a-policy {
+    CREATE SEQUENCE dsc_s;
+    CREATE ROLE dsc_reader;
+    CREATE TABLE dsc_r (o oid);
+    INSERT INTO dsc_r VALUES (2200);
+    ALTER TABLE dsc_r ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY dsc_p ON dsc_r USING (nextval('dsc_s') > 0);
+    GRANT SELECT ON dsc_r TO dsc_reader;
+    GRANT ALL ON SEQUENCE dsc_s TO dsc_reader;
+    SET ROLE dsc_reader;
+    SELECT obj_description((SELECT o FROM dsc_r), 'pg_namespace');
+    SELECT currval('dsc_s');
+}
+expect {
+    standard public schema
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-subquery-with-nextval-in-a-subquery-of-a-policy {
+    CREATE SEQUENCE dsc_s;
+    CREATE ROLE dsc_other_reader;
+    CREATE TABLE dsc_r (o oid);
+    INSERT INTO dsc_r VALUES (2200);
+    ALTER TABLE dsc_r ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY dsc_p ON dsc_r USING ((SELECT nextval('dsc_s')) > 0);
+    GRANT SELECT ON dsc_r TO dsc_other_reader;
+    GRANT ALL ON SEQUENCE dsc_s TO dsc_other_reader;
+    SET ROLE dsc_other_reader;
+    SELECT obj_description((SELECT o FROM dsc_r), 'pg_namespace');
+    SELECT currval('dsc_s');
+}
+expect {
+    standard public schema
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}

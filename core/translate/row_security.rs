@@ -27,8 +27,9 @@ use crate::{
     translate::{
         emitter::{with_columns_in_registers, Resolver},
         expr::{
-            bind_policy_subquery_value, bind_self_reference, translate_expr_no_constant_opt,
-            walk_expr, walk_expr_mut, NoConstantOptReason, SelfReference, WalkControl,
+            bind_policy_subquery_value, bind_self_reference, expr_is_volatile,
+            translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
+            SelfReference, WalkControl,
         },
         expression_index::single_table_column_usage,
         plan::{JoinInfo, JoinOrigin, JoinedTable, TableReferences, WhereTerm, WhereTermOrigin},
@@ -627,6 +628,20 @@ fn compute_scalar_selects_once(
         Ok(WalkControl::SkipChildren)
     })?;
     Ok(())
+}
+
+/// Whether `filter`, a bound [`JoinedTable::row_filter`], calls a volatile function, such as
+/// `nextval`, also in a `(SELECT <expr>)`.
+pub(super) fn filter_is_volatile(filter: &ast::Expr, resolver: &Resolver) -> Result<bool> {
+    let mut volatile = expr_is_volatile(filter, resolver)?;
+    walk_expr(filter, &mut |expr| {
+        if let ast::Expr::Subquery(select) = expr {
+            let value = single_value_of(select).expect("bound policy scalar SELECT");
+            volatile |= filter_is_volatile(value, resolver)?;
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(volatile)
 }
 
 fn reads_a_column(expr: &ast::Expr) -> Result<bool> {
