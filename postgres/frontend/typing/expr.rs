@@ -324,19 +324,12 @@ impl ParseState<'_> {
     ) -> Result<Expr> {
         if let Some(lexpr) = &lexpr {
             if is_row_expr(lexpr) {
-                if let Expr::SubqueryResult {
-                    subquery_id,
-                    query_type: SubqueryType::RowValue { .. },
-                    ..
-                } = &rexpr
-                {
+                if let Some(columns) = rexpr.row_subquery_columns() {
                     // A ROWCOMPARE SubLink compares the row with the subquery's columns as with
                     // a row constructor: `(a, b) < (SELECT 1, 2)` is like `(a, b) < (1, 2)`.
-                    let columns = self.cx.subquery_columns(*subquery_id);
                     let largs = row_args(lexpr.clone());
                     check_sublink_column_count(largs.len(), columns.len())?;
-                    let rargs = subquery_columns_of_row(&rexpr, columns.len());
-                    return self.make_row_comparison_op(name, largs, rargs);
+                    return self.make_row_comparison_op(name, largs, columns.collect());
                 }
                 if is_row_expr(&rexpr) {
                     let (largs, rargs) = (row_args(lexpr.clone()), row_args(rexpr));
@@ -1270,29 +1263,6 @@ fn row_args(expr: Expr) -> Vec<Expr> {
         unreachable!("the caller checked that the node is a RowExpr");
     };
     args
-}
-
-/// Returns one node for each of the first `count` columns of a row subquery's result.
-/// Example: `(a, b) < (SELECT x, y ..)` compares `a` with column 0 and `b` with column 1.
-fn subquery_columns_of_row(subquery: &Expr, count: usize) -> Vec<Expr> {
-    (0..count)
-        .map(|index| {
-            let mut node = subquery.clone();
-            let Expr::SubqueryResult {
-                query_type:
-                    SubqueryType::RowValue {
-                        num_regs, column, ..
-                    },
-                ..
-            } = &mut node
-            else {
-                unreachable!("the caller checked that the node reads the row of a subquery");
-            };
-            *num_regs = 1;
-            *column = index;
-            node
-        })
-        .collect()
 }
 
 /// Splits an infix operator's OpExpr from `make_op` into its operator, function, operands,
