@@ -681,6 +681,11 @@ pub trait Dialect: Send + Sync + 'static {
     /// offset with the key type's in_range function.
     fn frame_offset_evaluation(&self) -> FrameOffsetEvaluation;
 
+    /// True to bind each window of a WINDOW clause that no call uses, so that a wrong name in it
+    /// is an error. Example: `SELECT a FROM t WINDOW w AS (ORDER BY nosuch)` fails in PostgreSQL
+    /// and returns rows in SQLite.
+    fn binds_unused_windows(&self) -> bool;
+
     /// Whether a subquery used as an expression, such as `x = (SELECT ...)`,
     /// raises an error when it returns more than one row.
     ///

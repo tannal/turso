@@ -304,13 +304,93 @@ expect error {
 }
 
 @setup rows
-@compat-gap "syntax:window-function"
 test window-that-no-call-uses-with-a-window-call-in-its-order-by {
     SELECT x FROM wd WINDOW w AS (ORDER BY count(*) OVER w);
 }
 @sqlstate 42P20
 expect error {
     window functions are not allowed in window definitions
+}
+
+@setup rows
+test window-that-no-call-uses-with-a-column-that-does-not-exist {
+    SELECT x FROM wd WINDOW w AS (ORDER BY nosuch);
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+
+@setup rows
+test window-that-no-call-uses-with-a-column-that-does-not-exist-in-its-frame {
+    SELECT x FROM wd WINDOW w AS (ORDER BY x ROWS nosuch PRECEDING);
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+
+@setup rows
+test window-that-no-call-uses-in-an-exists-subquery {
+    SELECT EXISTS (SELECT 1 FROM wd WINDOW w AS (PARTITION BY nosuch));
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+
+@setup rows
+test window-that-no-call-uses-with-a-key-of-a-type-with-no-order {
+    SELECT x FROM wd WINDOW w AS (ORDER BY '{}'::json);
+}
+@sqlstate 42883
+expect error {
+    could not identify an ordering operator for type json
+}
+
+@setup rows
+test window-that-no-call-uses-with-a-partition-key-of-a-type-with-no-equality {
+    SELECT x FROM wd WINDOW w AS (PARTITION BY '{}'::json);
+}
+@sqlstate 42883
+expect error {
+    could not identify an equality operator for type json
+}
+
+@setup rows
+test windows-that-no-call-uses {
+    SELECT x, count(*) OVER v FROM wd WINDOW w AS (PARTITION BY y), v AS (ORDER BY x), u AS (w ORDER BY t ROWS NULL PRECEDING) ORDER BY x;
+}
+expect {
+    1|1
+    2|2
+}
+
+@setup rows
+test window-that-no-call-uses-with-an-aggregate-in-its-order-by {
+    SELECT 1 FROM wd WINDOW w AS (ORDER BY sum(x));
+}
+expect {
+    1
+}
+
+@setup rows
+test window-that-no-call-uses-with-a-subquery-in-its-order-by {
+    SELECT x FROM wd WINDOW w AS (ORDER BY (SELECT max(o.y) FROM wd o WHERE o.x <= wd.x)) ORDER BY x;
+}
+expect {
+    1
+    2
+}
+
+@setup rows
+@compat-gap "syntax:window-function"
+test window-that-no-call-uses-with-a-division-by-zero-in-its-order-by {
+    SELECT x FROM wd WINDOW w AS (ORDER BY 1 / (x - 1));
+}
+@sqlstate 22012
+expect error {
+    division by zero
 }
 expect @tursopg {
     1

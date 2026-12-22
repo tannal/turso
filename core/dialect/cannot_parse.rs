@@ -382,6 +382,10 @@ impl Dialect for DialectThatCannotParse {
         crate::dialect::FrameOffsetEvaluation::EachPartition
     }
 
+    fn binds_unused_windows(&self) -> bool {
+        false
+    }
+
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
         false
     }

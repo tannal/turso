@@ -782,6 +782,10 @@ impl Dialect for PostgresDialect {
         turso_core::dialect::FrameOffsetEvaluation::ByDialect
     }
 
+    fn binds_unused_windows(&self) -> bool {
+        true
+    }
+
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
         true
     }

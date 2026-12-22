@@ -2970,6 +2970,10 @@ mod typing {
             turso_core::dialect::FrameOffsetEvaluation::ByDialect
         }
 
+        fn binds_unused_windows(&self) -> bool {
+            true
+        }
+
         fn compound_order_by_terms(&self) -> turso_core::dialect::CompoundOrderByTerms {
             turso_core::dialect::CompoundOrderByTerms::FirstArmName
         }

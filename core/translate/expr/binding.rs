@@ -517,6 +517,54 @@ pub(in crate::translate) fn bind_names_and_subqueries(
     )
 }
 
+/// Binds and types each window of the WINDOW clause that no call uses, to report its errors:
+/// `SELECT a FROM t WINDOW w AS (ORDER BY nosuch)` fails.
+///
+/// FIXME(pg-window): PostgreSQL also evaluates the keys of such a window for each row, so
+/// `WINDOW w AS (ORDER BY 1 / (a - 1))` fails with a division by zero. Core does not.
+pub(in crate::translate) fn bind_unused_windows(
+    tables: &mut TableReferences,
+    query: &QueryBindContext,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    let unused: Vec<String> = query
+        .windows
+        .borrow()
+        .1
+        .iter()
+        .filter(|def| !def.names_bound)
+        .map(|def| def.name.clone())
+        .collect();
+    if unused.is_empty() {
+        return Ok(());
+    }
+    let mut binding = NameBinding {
+        tables: Some(tables),
+        subquery_context: Some((binder, connection)),
+        error: None,
+        inlinable_calls: 0,
+        inlined_functions: scope.inlined_functions.to_vec(),
+        inlined_depth: 0,
+        inlined_expressions: 0,
+        checks_function_body: false,
+    };
+    let scope = window_definition_scope(scope);
+    for name in unused {
+        bind_typed_named_window(
+            &mut binding,
+            &name,
+            query,
+            &scope,
+            resolver,
+            resolver.typing.typer(),
+        )?;
+    }
+    Ok(())
+}
+
 /// Binds an expression of `table`'s schema, as SQLite's
 /// sqlite3ResolveSelfReference: a CHECK constraint, the WHERE clause of a
 /// partial index, an index expression, a generated column or a row security
@@ -2322,16 +2370,7 @@ fn bind_typed_window_of_call(
     resolver: &Resolver<'_>,
     typing: &StatementTypingState,
 ) -> Result<crate::translate::plan::Window> {
-    // The query evaluates the expressions of each window that it computes. A window call in
-    // them is refused before it binds a named window, which can be the window being bound:
-    // `WINDOW w AS (ORDER BY count(*) OVER w)`.
-    let scope = &BindScope {
-        never_evaluated: false,
-        allows_set_returning: false,
-        allows_windows: false,
-        in_window_definition: true,
-        ..*scope
-    };
+    let scope = &window_definition_scope(scope);
     let (base_name, own) = match over {
         ast::Over::Name(name) => (Some(name), None),
         ast::Over::Window(window) => (window.base.as_ref(), Some(window)),
@@ -2395,6 +2434,20 @@ fn bind_typed_window_of_call(
     }
     window.frame = typed_window_frame(frame);
     Ok(window)
+}
+
+/// Returns the scope of the keys and the frame offsets of a typed window.
+fn window_definition_scope<'a>(scope: &BindScope<'a>) -> BindScope<'a> {
+    // The query evaluates the expressions of each window that it computes. A window call in
+    // them is refused before it binds a named window, which can be the window being bound:
+    // `WINDOW w AS (ORDER BY count(*) OVER w)`.
+    BindScope {
+        never_evaluated: false,
+        allows_set_returning: false,
+        allows_windows: false,
+        in_window_definition: true,
+        ..*scope
+    }
 }
 
 /// Returns a typed window's frame. The parser and the typer
@@ -2469,6 +2522,18 @@ fn bind_typed_window_keys(
             binding.tables.as_deref(),
         )?;
         inline_calls_of_window_part(binding, key)?;
+    }
+    // Only a window that a call uses is sorted, so look up each key's order here: `WINDOW w AS
+    // (ORDER BY j)` fails for a json column j.
+    let ordered = order_by
+        .iter()
+        .map(|(key, _, _)| (key, crate::dialect::KeyRequirement::Order));
+    let grouped = partition_by
+        .iter()
+        .map(|key| (key, crate::dialect::KeyRequirement::Equality));
+    for (key, need) in ordered.chain(grouped) {
+        let ty = typing.value_type(key, binding.tables.as_deref());
+        resolver.catalog.typer().key_order(ty, need)?;
     }
     remove_repeated_keys(partition_by, |key| key);
     remove_repeated_keys(order_by, |(key, _, _)| key);
