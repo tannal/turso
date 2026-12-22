@@ -1721,9 +1721,11 @@ fn bind_typed_call(
         )?;
     }
     if let Some(filter) = filter {
-        // FILTER cannot hold a window call, even in a select list: `count(*) FILTER (WHERE
-        // rank() OVER () > 1)` fails in PostgreSQL.
+        // FILTER cannot hold an aggregate or a window call, even in a select list: `count(*)
+        // FILTER (WHERE sum(a) > 1)` and `count(*) FILTER (WHERE rank() OVER () > 1)` fail in
+        // PostgreSQL.
         let filter_scope = BindScope {
+            allows_aggregates: false,
             allows_windows: false,
             in_window_definition: false,
             completion: FinishMode::Place(crate::dialect::ExprClauseKind::Condition {
@@ -1957,11 +1959,15 @@ fn bind_typed_aggregate(
             } => (name, true, None, vec![], vec![], vec![], filter_over),
             _ => unreachable!("the typer keeps the call node of an aggregate"),
         };
-    if !scope.allows_aggregates {
+    // The clause of the query that computes the call decides. `count(*) FILTER (WHERE sum(t.a) > 1)
+    // OVER ()` works in a subquery whose outer query reads t, because the outer query computes the
+    // sum.
+    let owner_clause = clause_of_query(scope, owner);
+    if !owner_clause.allows_aggregates {
         return Err(resolver.catalog.dialect.refusal_error(
             crate::dialect::Refusal::AggregateNotAllowed {
                 function: name.as_str(),
-                clause: scope.clause_name(),
+                clause: owner_clause.clause_name(),
             },
         ));
     }
@@ -3898,12 +3904,7 @@ fn add_aggregate_of_query<'s>(
     owner: usize,
     resolver: &Resolver<'_>,
 ) -> Result<&'s BindScope<'s>> {
-    let mut owner_clause = scope;
-    for _ in 0..owner {
-        owner_clause = owner_clause
-            .parent
-            .expect("the query that computes an aggregate encloses the clause");
-    }
+    let owner_clause = clause_of_query(scope, owner);
     // Like SQLite's sqlite3Select, a query computes only the aggregates of its
     // result columns, ORDER BY and HAVING (sqlite3ExprAnalyzeAggList). The
     // code that reads another one reports the misuse.
@@ -3963,6 +3964,17 @@ fn add_aggregate_of_query<'s>(
         clause = current.parent;
     }
     Ok(owner_clause)
+}
+
+/// Returns the clause of the query `owner` queries out from the query of `scope`.
+fn clause_of_query<'s>(scope: &'s BindScope<'s>, owner: usize) -> &'s BindScope<'s> {
+    let mut owner_clause = scope;
+    for _ in 0..owner {
+        owner_clause = owner_clause
+            .parent
+            .expect("the query that computes an aggregate encloses the clause");
+    }
+    owner_clause
 }
 
 /// Holds the error for the aggregate call `name` that no query computes, in

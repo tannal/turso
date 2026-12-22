@@ -359,3 +359,46 @@ expect {
     4|a|c|c|c|A
     5|a|d|d|d|D
 }
+
+@setup rows
+test aggregate-in-the-filter-of-a-call-with-over {
+    SELECT a, count(*) FILTER (WHERE sum(b) > 3) OVER () FROM wa GROUP BY a;
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in FILTER
+}
+
+@setup rows
+test aggregate-in-the-filter-of-an-aggregate {
+    SELECT count(*) FILTER (WHERE sum(b) > 3) FROM wa;
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in FILTER
+}
+
+@setup rows
+test aggregate-of-the-query-in-a-subquery-in-a-filter {
+    SELECT a, count(*) FILTER (WHERE (SELECT sum(wa.b) FROM wa x LIMIT 1) > 1) OVER () FROM wa GROUP BY a;
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in FILTER
+}
+
+@setup rows
+test aggregate-of-the-outer-query-in-a-filter {
+    SELECT (SELECT count(*) FILTER (WHERE sum(wa.b) > 1) OVER () FROM wa x LIMIT 1) FROM wa;
+}
+expect {
+    4
+}
+
+@setup rows
+test aggregate-over-its-own-query-in-a-filter {
+    SELECT count(*) FILTER (WHERE (SELECT sum(x.b) FROM wa x) > 1) OVER () FROM wa LIMIT 1;
+}
+expect {
+    4
+}
