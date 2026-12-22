@@ -197,3 +197,85 @@ test function-in-from-sees-the-now-of-its-statement {
 expect {
     t|t
 }
+
+# ROWS FROM with several calls runs them side by side. A call with no more
+# rows gives NULLs until no call has more rows.
+test rows-from-with-several-functions-pads-the-shorter-ones-with-null {
+    SELECT * FROM ROWS FROM (generate_series(1, 2), generate_series(5, 7)) AS t(a, b);
+    SELECT * FROM ROWS FROM (generate_series(1, 2), generate_series(5, 7)) WITH ORDINALITY AS t(a, b, n);
+    SELECT * FROM ROWS FROM (generate_series(1, 2), upper('x')) AS t(a, b);
+    SELECT * FROM ROWS FROM (generate_series(1, 2), generate_series(1, NULL::int)) AS t(a, b);
+    SELECT count(*) FROM ROWS FROM (generate_series(1, 0), unnest('{}'::int[])) AS t(a, b);
+}
+expect {
+    1|5
+    2|6
+    |7
+    1|5|1
+    2|6|2
+    |7|3
+    1|X
+    2|
+    1|
+    2|
+    0
+}
+
+# The table takes the name of the first function. With several functions, the
+# table alias does not name the column of a function that returns one value.
+test rows-from-with-several-functions-names-its-columns-after-the-functions {
+    SELECT generate_series.* FROM ROWS FROM (generate_series(1, 2), unnest(ARRAY['a']));
+    SELECT unnest FROM ROWS FROM (generate_series(1, 2), unnest(ARRAY['a'])) AS t;
+}
+expect {
+    1|a
+    2|
+    a
+    
+}
+
+test rows-from-with-several-functions-reads-an-earlier-table {
+    CREATE TABLE rows_from_source (id int, n int, a text[]);
+    INSERT INTO rows_from_source VALUES (1, 2, ARRAY['x']), (2, 1, ARRAY['y', 'z']);
+    SELECT s.id, t.* FROM rows_from_source s, ROWS FROM (generate_series(1, s.n), unnest(s.a)) AS t(g, u) ORDER BY 1, 2, 3;
+}
+expect {
+    1|1|x
+    1|2|
+    2|1|y
+    2||z
+}
+
+test rows-from-with-several-functions-cannot-have-a-column-definition-list {
+    SELECT * FROM ROWS FROM (generate_series(1, 2), generate_series(1, 3)) AS t(a int, b int);
+}
+@sqlstate 42601
+expect error {
+    ROWS FROM\(\) with multiple functions cannot have a column definition list
+}
+
+test rows-from-with-several-functions-and-a-column-definition-list-inside {
+    SELECT * FROM ROWS FROM (json_to_record('{"a":1}') AS (a int), generate_series(1, 2)) AS t;
+    SELECT * FROM ROWS FROM (json_to_record('{"a":1}') AS (a int), generate_series(1, 2)) WITH ORDINALITY AS t(x, y, z);
+}
+expect {
+    1|1
+    |2
+    1|1|1
+    |2|2
+}
+
+# A name inside ROWS FROM is a function, also when a WITH query has that name.
+test rows-from-calls-a-function-with-the-name-of-a-recursive-query {
+    WITH RECURSIVE generate_series(n) AS (
+        SELECT 1
+        UNION ALL
+        SELECT s.n + x.a FROM generate_series s, ROWS FROM (generate_series(1, 1), generate_series(1, 1)) AS x(a, b) WHERE s.n < 3
+    )
+    SELECT n FROM generate_series;
+}
+expect {
+    1
+    2
+    3
+}
