@@ -900,7 +900,8 @@ pub struct StringArgument {
 }
 
 /// The string constant arguments of the function calls in the stored expressions of a
-/// CREATE TABLE, ALTER TABLE, CREATE POLICY or CREATE INDEX statement. None for others.
+/// CREATE TABLE, ALTER TABLE, CREATE POLICY, CREATE INDEX or CREATE DOMAIN statement. None for
+/// others.
 pub fn string_arguments_of_table_statement(parse_result: &ParseResult) -> Vec<StringArgument> {
     let mut stored = StoredExpressions::default();
     for stmt in &parse_result.protobuf.stmts {
@@ -908,7 +909,8 @@ pub fn string_arguments_of_table_statement(parse_result: &ParseResult) -> Vec<St
             node @ (NodeEnum::CreateStmt(_)
             | NodeEnum::AlterTableStmt(_)
             | NodeEnum::CreatePolicyStmt(_)
-            | NodeEnum::IndexStmt(_)),
+            | NodeEnum::IndexStmt(_)
+            | NodeEnum::CreateDomainStmt(_)),
         ) = stmt.stmt.as_ref().and_then(|stmt| stmt.node.as_ref())
         {
             collect_stored_expressions(node, &mut stored);
@@ -1064,6 +1066,23 @@ fn collect_stored_expressions<'a>(node: &'a NodeEnum, stored: &mut StoredExpress
         NodeEnum::ColumnDef(column) => {
             collect_default_constants(column.type_name.as_ref(), &column.constraints, stored);
             nodes(&column.constraints, stored);
+        }
+        // Only the DEFAULT: a domain CHECK keeps the names that it writes.
+        NodeEnum::CreateDomainStmt(domain) => {
+            collect_default_constants(domain.type_name.as_ref(), &domain.constraints, stored);
+            let defaults = domain
+                .constraints
+                .iter()
+                .filter_map(|node| match &node.node {
+                    Some(NodeEnum::Constraint(constraint))
+                        if constraint.contype
+                            == pg_query::protobuf::ConstrType::ConstrDefault as i32 =>
+                    {
+                        constraint.raw_expr.as_deref()?.node.as_ref()
+                    }
+                    _ => None,
+                });
+            stored.expressions.extend(defaults);
         }
         NodeEnum::Constraint(constraint) => {
             if let Some(expr) = constraint.raw_expr.as_deref().and_then(|e| e.node.as_ref()) {
@@ -1466,7 +1485,11 @@ mod tests {
             constants(alter),
             [(alter.find("'t'").unwrap(), "t".to_string())]
         );
-        assert!(constants("CREATE DOMAIN d AS regclass DEFAULT 't'").is_empty());
+        let domain = "CREATE DOMAIN d AS regclass DEFAULT 't' CHECK (VALUE <> 'u'::regclass)";
+        assert_eq!(
+            constants(domain),
+            [(domain.find("'t'").unwrap(), "t".to_string())]
+        );
         let default = "CREATE TABLE r (c regclass DEFAULT 't', d text DEFAULT 'u')";
         assert_eq!(
             constants(default),

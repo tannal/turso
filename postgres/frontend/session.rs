@@ -1731,9 +1731,19 @@ impl DeferredOperation {
                                 None,
                             ));
                         }
-                        vec![ast_statement(ast::Stmt::DialectCatalog {
-                            sql: stmt.sql.clone(),
-                        })]
+                        // The DEFAULT that CREATE DOMAIN stores names each relation and type
+                        // of a regclass or regtype constant by its oid.
+                        let sql = match stmt.stmt {
+                            PgTypeStmt::CreateDomain { .. } => {
+                                let parse_result =
+                                    turso_pg_parser::parse(&stmt.sql).map_err(sql_parse_error)?;
+                                resolve_reg_constants(conn, Cow::Borrowed(&stmt.sql), parse_result)?
+                                    .0
+                                    .into_owned()
+                            }
+                            _ => stmt.sql.clone(),
+                        };
+                        vec![ast_statement(ast::Stmt::DialectCatalog { sql })]
                     }
                     FrontendStmt::Truncate(stmt) => {
                         if conn.is_tx_read_only() {
