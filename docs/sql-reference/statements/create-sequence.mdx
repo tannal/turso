@@ -298,10 +298,21 @@ SELECT last_value, is_called FROM s;  -- 10 | 1
 
 `is_called` is 0 until `nextval()` or `setval()` with `is_called` true has run.
 `last_value` is the value of the last call, or the start value before the first.
+
+A query reads the sequence once, when it starts. The rows of a joined table do not
+read it again, also when they call `nextval()`. A correlated subquery runs once for each
+outer row, so it reads the sequence each time:
+
+```sql
+CREATE SEQUENCE s;
+SELECT x.n, s.last_value
+FROM (SELECT nextval('s') AS n FROM (VALUES (1), (2))) x, s;  -- 1 | 1, 2 | 1
+SELECT x.n, (SELECT last_value FROM s WHERE x.n > 0)
+FROM (SELECT nextval('s') AS n FROM (VALUES (1), (2))) x;     -- 3 | 3, 4 | 4
+```
+
 The read shows the calls of other connections and the earlier calls of the same
 transaction, as `nextval()` does, and not the snapshot of the transaction.
-A subquery reads the sequence each time it runs, so a correlated subquery sees
-the calls that the earlier rows made.
 
 ## Errors
 

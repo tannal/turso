@@ -501,6 +501,127 @@ expect error {
 
 # --- Reading a sequence in FROM ---
 
+# A query reads a sequence in FROM one time, not once for each row of the table
+# that it is joined with.
+test sequence-relation-cross-joined-with-nextval {
+    CREATE SEQUENCE join_cross_joined;
+    WITH x AS NOT MATERIALIZED (SELECT nextval('join_cross_joined') AS n FROM (VALUES (1), (2), (3)))
+    SELECT x.n, s.last_value FROM x CROSS JOIN join_cross_joined s ORDER BY x.n;
+}
+expect {
+    1|1
+    2|1
+    3|1
+}
+
+test sequence-relation-comma-joined-first-with-nextval {
+    CREATE SEQUENCE join_comma_joined_first;
+    WITH x AS NOT MATERIALIZED (SELECT nextval('join_comma_joined_first') AS n FROM (VALUES (1), (2), (3)))
+    SELECT x.n, s.last_value FROM join_comma_joined_first s, x ORDER BY x.n;
+}
+expect {
+    1|1
+    2|1
+    3|1
+}
+
+test sequence-relation-inner-joined-with-nextval {
+    CREATE SEQUENCE join_inner_joined;
+    WITH x AS NOT MATERIALIZED (SELECT nextval('join_inner_joined') AS n FROM (VALUES (1), (2), (3)))
+    SELECT x.n, s.last_value FROM x JOIN join_inner_joined s ON s.last_value = x.n ORDER BY x.n;
+}
+expect {
+    1|1
+}
+
+test sequence-relation-inner-joined-first-with-nextval {
+    CREATE SEQUENCE join_inner_joined_first;
+    WITH x AS NOT MATERIALIZED (SELECT nextval('join_inner_joined_first') AS n FROM (VALUES (1), (2), (3)))
+    SELECT x.n, s.last_value FROM join_inner_joined_first s JOIN x ON s.last_value = x.n ORDER BY x.n;
+}
+expect {
+    1|1
+}
+
+test sequence-relation-left-joined-with-nextval {
+    CREATE SEQUENCE join_left_joined;
+    WITH x AS NOT MATERIALIZED (SELECT nextval('join_left_joined') AS n FROM (VALUES (1), (2), (3)))
+    SELECT x.n, s.last_value FROM x LEFT JOIN join_left_joined s ON s.last_value = x.n;
+}
+expect {
+    1|1
+    2|
+    3|
+}
+
+test sequence-relation-left-joined-first-with-nextval {
+    CREATE SEQUENCE join_left_joined_first;
+    WITH x AS NOT MATERIALIZED (SELECT nextval('join_left_joined_first') AS n FROM (VALUES (1), (2), (3)))
+    SELECT x.n, s.last_value FROM join_left_joined_first s LEFT JOIN x ON s.last_value = x.n ORDER BY x.n;
+}
+expect {
+    1|1
+}
+
+test sequence-relation-right-joined-with-nextval {
+    CREATE SEQUENCE join_right_joined;
+    WITH x AS NOT MATERIALIZED (SELECT nextval('join_right_joined') AS n FROM (VALUES (1), (2), (3)))
+    SELECT x.n, s.last_value FROM x RIGHT JOIN join_right_joined s ON s.last_value = x.n ORDER BY x.n;
+}
+expect {
+    1|1
+}
+
+test sequence-relation-full-joined-with-nextval {
+    CREATE SEQUENCE join_full_joined;
+    WITH x AS NOT MATERIALIZED (SELECT nextval('join_full_joined') AS n FROM (VALUES (1), (2), (3)))
+    SELECT x.n, s.last_value FROM x FULL JOIN join_full_joined s ON s.last_value = x.n ORDER BY x.n;
+}
+expect {
+    1|1
+    2|
+    3|
+}
+
+test sequence-relation-in-a-subquery-joined-with-nextval {
+    CREATE SEQUENCE join_sub;
+    SELECT x.n, b.v FROM (SELECT nextval('join_sub') AS n FROM (VALUES (1), (2), (3))) x,
+        (SELECT last_value AS v FROM join_sub) b;
+}
+expect {
+    1|1
+    2|1
+    3|1
+}
+
+test sequence-relation-full-joined-after-an-earlier-nextval {
+    CREATE SEQUENCE join_full5 START 5;
+    SELECT nextval('join_full5');
+    SELECT x.n, s.last_value
+    FROM (SELECT nextval('join_full5') AS n FROM (VALUES (1), (2), (3))) x
+    FULL JOIN join_full5 s ON s.last_value = x.n ORDER BY x.n IS NULL, x.n;
+}
+expect {
+    5
+    6|
+    7|
+    8|
+    |5
+}
+
+test sequence-relation-cross-joined-after-an-earlier-nextval {
+    CREATE SEQUENCE join_cross5 START 5;
+    SELECT nextval('join_cross5');
+    SELECT x.n, s.last_value
+    FROM (SELECT nextval('join_cross5') AS n FROM (VALUES (1), (2), (3))) x, join_cross5 s;
+}
+expect {
+    5
+    6|5
+    7|5
+    8|5
+}
+
 # A correlated subquery reads the sequence again each time it runs, so each
 # row sees the nextval of the rows before it.
 test sequence-relation-is-read-again-for-each-row-of-a-correlated-subquery {
@@ -512,4 +633,43 @@ expect {
     1|1
     2|2
     3|3
+}
+
+# A subquery that joins a sequence with itself keeps the rows of one side in a
+# table. The table is filled again for each outer row, so both sides agree.
+test joined-sequence-is-read-again-for-each-row-of-a-correlated-subquery {
+    CREATE SEQUENCE rescan_join;
+    SELECT g.n, (SELECT b.last_value FROM rescan_join a JOIN rescan_join b
+                 ON a.last_value = b.last_value WHERE g.n > 0)
+    FROM (SELECT nextval('rescan_join') AS n FROM (VALUES (1), (2), (3))) g;
+}
+expect {
+    1|1
+    2|2
+    3|3
+}
+
+test nested-sequence-is-read-again-for-each-row-of-a-correlated-subquery {
+    CREATE SEQUENCE rescan_nested;
+    SELECT g.n, (SELECT b.v FROM rescan_nested a CROSS JOIN
+                 (SELECT max(last_value) AS v FROM rescan_nested) b WHERE g.n > 0)
+    FROM (SELECT nextval('rescan_nested') AS n FROM (VALUES (1), (2), (3))) g;
+}
+expect {
+    1|1
+    2|2
+    3|3
+}
+
+# A MATERIALIZED CTE reads the sequence once.
+test materialized-cte-reads-a-sequence-once {
+    CREATE SEQUENCE rescan_cte;
+    SELECT g.n, (WITH c AS MATERIALIZED (SELECT last_value AS v FROM rescan_cte)
+                 SELECT a.v + b.v FROM c a JOIN c b ON a.v = b.v WHERE g.n > 0)
+    FROM (SELECT nextval('rescan_cte') AS n FROM (VALUES (1), (2), (3))) g;
+}
+expect {
+    1|2
+    2|2
+    3|2
 }

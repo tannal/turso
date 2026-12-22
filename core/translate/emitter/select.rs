@@ -102,18 +102,8 @@ pub(in crate::translate) fn emit_query<'a>(
 
     emit_before_loop_subqueries(program, plan, t_ctx)?;
 
-    // Read the sequence's state each time this scan runs, so a correlated subquery
-    // `(SELECT last_value FROM s WHERE t.x > 0)` sees the nextval of earlier rows.
-    if let Some(read) = plan.sequence_state.take() {
-        crate::translate::sequence::emit_sequence_state_read(
-            program,
-            &t_ctx.resolver,
-            read.namespace,
-            &read.sequence.name,
-            &read.sequence,
-            read.value,
-            read.is_called,
-        )?;
+    if plan.reads_sequence_state() {
+        crate::translate::subquery::emit_sequence_state_reads(program, plan, &t_ctx.resolver)?;
     }
 
     // Handle VALUES clause - emit values after subqueries are prepared

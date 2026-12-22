@@ -40,9 +40,9 @@ use crate::{
         },
         optimizer::optimize_select_plan,
         plan::{
-            plan_has_outer_scope_dependency, plan_is_correlated, ColumnUsedMask, EvalAt, JoinInfo,
-            JoinOrderMember, JoinedTable, NonFromClauseSubquery, Plan, SubqueryEvalPhase,
-            SubqueryOrigin, SubqueryState, TableReferences,
+            plan_has_outer_scope_dependency, plan_is_correlated, plan_reads_sequence_state,
+            ColumnUsedMask, EvalAt, JoinInfo, JoinOrderMember, JoinedTable, NonFromClauseSubquery,
+            Plan, SubqueryEvalPhase, SubqueryOrigin, SubqueryState, TableReferences,
         },
     },
     types::Value,
@@ -1295,6 +1295,7 @@ fn pre_materialize_multi_ref_ctes_in_tables(
                                     from_clause_subquery.plan.as_mut(),
                                     t_ctx,
                                     &from_clause_subquery.columns,
+                                    TableFill::Once,
                                 )
                             },
                         )?;
@@ -1551,6 +1552,70 @@ fn emit_from_clause_table(
         );
     }
     program.pop_current_parent_explain();
+    Ok(())
+}
+
+/// Reads the sequences in the FROM clause of `plan` into their registers, one time for each run
+/// of `plan`. The rows of a join partner do not read them again:
+///
+/// ```sql
+/// -- last_value is the same in all rows
+/// SELECT x.n, s.last_value FROM (SELECT nextval('s') AS n FROM t) x, s;
+/// -- the subquery runs for each row of x, so each row has its own last_value
+/// SELECT x.n, (SELECT last_value FROM s WHERE x.n > 0) FROM (SELECT nextval('s') AS n FROM t) x;
+/// ```
+///
+/// A sequence in a subquery in FROM is read here too. A subquery that runs on its own schedule
+/// reads its sequences itself: a CTE that is kept in a table, a recursive CTE, and a LATERAL
+/// subquery that PostgreSQL does not merge into the query.
+#[inline(never)]
+pub(super) fn emit_sequence_state_reads(
+    program: &mut ProgramBuilder,
+    plan: &mut SelectPlan,
+    resolver: &Resolver,
+) -> Result<()> {
+    if let Some(read) = plan.sequence_state.as_mut().filter(|read| !read.emitted) {
+        super::sequence::emit_sequence_state_read(
+            program,
+            resolver,
+            read.namespace,
+            &read.sequence.name,
+            &read.sequence,
+            read.value,
+            read.is_called,
+        )?;
+        read.emitted = true;
+    }
+    for table in plan.table_references.joined_tables_mut() {
+        let Table::FromClauseSubquery(subquery) = &mut table.table else {
+            continue;
+        };
+        if subquery.requires_table_materialization() || !plan_reads_sequence_state(&subquery.plan) {
+            continue;
+        }
+        let is_lateral = table.join_info.as_ref().is_some_and(|info| info.lateral);
+        match Arc::make_mut(subquery).plan.as_mut() {
+            Plan::Select(plan) => {
+                if !is_lateral || select_core_can_be_flattened(plan) {
+                    emit_sequence_state_reads(program, plan, resolver)?;
+                }
+            }
+            Plan::CompoundSelect {
+                left, right_most, ..
+            } => {
+                if !is_lateral {
+                    for (plan, _) in left {
+                        emit_sequence_state_reads(program, plan, resolver)?;
+                    }
+                    emit_sequence_state_reads(program, right_most, resolver)?;
+                }
+            }
+            Plan::RecursiveCte(_) => {}
+            Plan::Delete(_) | Plan::Update(_) => {
+                unreachable!("DELETE/UPDATE plans cannot be FROM clause subqueries")
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1829,6 +1894,15 @@ fn emit_materialized_table_rows(
     t_ctx: &mut TranslateCtx,
     from_clause_subquery: &mut FromClauseSubquery,
 ) -> Result<usize> {
+    // PostgreSQL also reads a sequence once for a CTE that it does not merge into the query.
+    let fill = if plan_is_correlated(&from_clause_subquery.plan)
+        || (!from_clause_subquery.requires_table_materialization()
+            && plan_reads_sequence_state(&from_clause_subquery.plan))
+    {
+        TableFill::EachRun
+    } else {
+        TableFill::Once
+    };
     let (result_columns_start, cursor_id, shared_table) = program.with_materialization_eqp(
         from_clause_subquery.cte_id(),
         &from_clause_subquery.name,
@@ -1838,6 +1912,7 @@ fn emit_materialized_table_rows(
                 from_clause_subquery.plan.as_mut(),
                 t_ctx,
                 &from_clause_subquery.columns,
+                fill,
             )
         },
     )?;
@@ -2171,7 +2246,7 @@ fn emit_indexed_materialized_subquery(
         };
     }
 
-    let build_end = if plan_is_correlated(plan) {
+    let build_end = if plan_is_correlated(plan) || plan_reads_sequence_state(plan) {
         None
     } else {
         let label = program.allocate_label();
@@ -2208,12 +2283,23 @@ fn emit_indexed_materialized_subquery(
     Ok(())
 }
 
+/// How often the table of a FROM clause subquery is filled when the query around it runs
+/// more than once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableFill {
+    /// In the first run. Later runs read the same rows.
+    Once,
+    /// In each run.
+    EachRun,
+}
+
 #[inline(never)]
 fn emit_materialized_subquery_table(
     program: &mut ProgramBuilder,
     plan: &mut Plan,
     t_ctx: &mut TranslateCtx,
     columns: &[Column],
+    fill: TableFill,
 ) -> Result<(usize, CursorID, Option<MaterializedCteInfo>)> {
     use super::plan::EphemeralRowidMode;
 
@@ -2242,7 +2328,7 @@ fn emit_materialized_subquery_table(
     // A correlated parent query can reach this code more than once.
     // SQLite keeps an uncorrelated FROM source for the full statement, and
     // fills it in a subroutine that later references of a CTE call too.
-    let fill_subroutine = if plan_is_correlated(plan) {
+    let fill_subroutine = if fill == TableFill::EachRun {
         None
     } else {
         let fill_subroutine = Subroutine {

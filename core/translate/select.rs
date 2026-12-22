@@ -1238,6 +1238,7 @@ pub(super) fn plan_bound_select(
             sequence,
             value,
             is_called,
+            emitted: false,
         }));
     }
     super::row_security::plan_filters(

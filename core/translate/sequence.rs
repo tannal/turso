@@ -343,6 +343,8 @@ pub(super) struct SequenceStateRead {
     pub(super) sequence: Box<Sequence>,
     pub(super) value: usize,
     pub(super) is_called: usize,
+    /// Whether the read is emitted.
+    pub(super) emitted: bool,
 }
 
 /// Emit bytecode that reads the state row `(value, is_called)` of a sequence
