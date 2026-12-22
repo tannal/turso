@@ -478,6 +478,9 @@ fn get_expr_worker(conn: &Connection, expr: &Value, relid: &Value, pretty: bool)
     if let Some(printed) = crate::catalog::index_expression_text(conn, stored, mode) {
         return Ok(datum::text(&printed?));
     }
+    if let Some(printed) = crate::user_types::domain_default_text(conn, stored, mode) {
+        return Ok(datum::text(&printed?));
+    }
     let Some(text) = crate::policies::stored_condition_text(conn, stored, mode).transpose()? else {
         // FIXME(pg-ruleutils): PostgreSQL parses any text as a node tree. We store no node trees,
         // so a value that is not one of our stored forms is refused.

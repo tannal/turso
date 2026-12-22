@@ -1350,7 +1350,7 @@ fn emit_create_domain(
         }
     }
     let default = default_expression
-        .map(|expression| new_domain_default(ctx, state, namespace, domain_name, base, expression))
+        .map(|expression| new_domain_default(ctx, namespace, domain_name, base_type, expression))
         .transpose()?
         .flatten();
     let array_name = new_type_array_name(
@@ -1519,14 +1519,35 @@ struct NewDomainDefault {
     uses: crate::depends::ExpressionUses,
 }
 
-/// The stored form of `pg_type.typdefaultbin`: the text of the DEFAULT with each type and each
-/// regclass constant as its statement resolved it. [`stored_domain_default`] reads it.
-// FIXME(pg-catalog): PostgreSQL stores the expression tree in typdefaultbin. pg_get_expr of
-// this form fails with 0A000.
+/// The stored form of `pg_type.typdefaultbin`.
+// FIXME(pg-catalog): PostgreSQL stores the expression tree in typdefaultbin.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredDomainDefault {
+    /// The text of the DEFAULT with each type and each regclass constant as its statement
+    /// resolved it.
     domaindefault: String,
+    /// The base type of the domain, to which the DEFAULT is converted. `pg_get_expr` gets only
+    /// this value, not the domain.
+    basetype: Oid,
+    basetypmod: i32,
+    basecollation: Oid,
+}
+
+impl StoredDomainDefault {
+    fn expr(&self) -> turso_core::Result<ast::Expr> {
+        turso_pg_parser::type_stmt::domain_default(&self.domaindefault).map_err(sql_parse_error)
+    }
+
+    fn base_type(&self) -> ast::ValueType {
+        ast::ValueType {
+            ty: ast::DialectType {
+                id: ast::TypeId(self.basetype),
+                modifier: ast::TypeMod(self.basetypmod),
+            },
+            collation: ast::CollationId(self.basecollation),
+        }
+    }
 }
 
 /// The cookDefault part of `DefineDomain`: checks the DEFAULT `expression` as the DEFAULT of
@@ -1534,15 +1555,19 @@ struct StoredDomainDefault {
 /// PostgreSQL does not store.
 fn new_domain_default(
     ctx: &CmdContext<'_>,
-    state: &SchemaState,
     namespace: NamespaceId,
     domain_name: &str,
-    base: &ast::Type,
+    base_type: ast::ValueType,
     expression: &str,
 ) -> turso_core::Result<Option<NewDomainDefault>> {
-    let text = qualified_domain_expression(ctx.connection, expression)?;
-    let expr = turso_pg_parser::type_stmt::domain_default(&text).map_err(sql_parse_error)?;
-    let column = base_type_column(ctx.connection, state, domain_name, base)?;
+    let stored = StoredDomainDefault {
+        domaindefault: qualified_domain_expression(ctx.connection, expression)?,
+        basetype: base_type.ty.id.0,
+        basetypmod: base_type.ty.modifier.0,
+        basecollation: base_type.collation.0,
+    };
+    let expr = stored.expr()?;
+    let column = base_type_column(domain_name, base_type);
     ctx.check_domain_default(expr.clone(), &column)?;
     let what = turso_core::AnalyzedExpression::Default(&column);
     let analyzed = ctx.analyze_new_expression(namespace, what, &expr)?;
@@ -1556,46 +1581,26 @@ fn new_domain_default(
         &expr,
         crate::ruleutils::PrintMode::PLAIN,
     )?;
-    let stored = serde_json::to_string(&StoredDomainDefault {
-        domaindefault: text,
-    })
-    .expect("a string serializes");
     Ok(Some(NewDomainDefault {
         printed,
-        stored,
+        stored: serde_json::to_string(&stored).expect("strings and numbers serialize"),
         uses: crate::depends::ExpressionUses::of(analyzed)?,
     }))
 }
 
 /// A column named `name` of the type `base`, with no DEFAULT.
-fn base_type_column(
-    conn: &Connection,
-    state: &SchemaState,
-    name: &str,
-    base: &ast::Type,
-) -> turso_core::Result<turso_core::schema::Column> {
-    let definition = ast::ColumnDefinition {
-        col_name: ast::Name::exact(name.to_string()),
-        col_type: Some(base.clone()),
-        constraints: Vec::new(),
-    };
-    let search_order: Vec<_> = conn
-        .search_order()
-        .into_iter()
-        .map(|qualifier| qualifier.target)
-        .collect();
-    // CREATE DOMAIN checked the use of the base type before.
-    let usage_role = turso_core::UsageRole::none();
-    let typing = turso_core::schema::ColumnTyping {
-        typer: Some(state.typer()),
-        search_order: &search_order,
-        usage_role: &usage_role,
-    };
-    turso_core::schema::Column::from_definition(
-        &definition,
-        turso_core::schema::FromDefinitionFlags::empty(),
-        typing,
-    )
+fn base_type_column(name: &str, base: ast::ValueType) -> turso_core::schema::Column {
+    let mut column = turso_core::schema::Column::new(
+        name.to_string(),
+        String::new(),
+        None,
+        None,
+        turso_core::schema::Type::Blob,
+        None,
+        Default::default(),
+    );
+    column.set_value_type(base);
+    column
 }
 
 /// Whether `expr` is a NULL constant, as the DEFAULT `NULL` of a domain over int is.
@@ -1666,9 +1671,27 @@ fn stored_domain_default(stored: &StoredType) -> turso_core::Result<Option<ast::
     };
     let default: StoredDomainDefault =
         serde_json::from_str(text).expect("typdefaultbin of a domain is its stored form");
-    turso_pg_parser::type_stmt::domain_default(&default.domaindefault)
-        .map(Some)
-        .map_err(sql_parse_error)
+    default.expr().map(Some)
+}
+
+/// The DEFAULT of a domain as PostgreSQL prints it. None when `stored` is not a value of
+/// `typdefaultbin`.
+pub(crate) fn domain_default_text(
+    conn: &Connection,
+    stored: &str,
+    mode: crate::ruleutils::PrintMode,
+) -> Option<turso_core::Result<String>> {
+    let default: StoredDomainDefault = serde_json::from_str(stored).ok()?;
+    Some(default.expr().and_then(|expr| {
+        crate::ruleutils::print_stored_expression(
+            conn,
+            // A DEFAULT names no table and no VALUE, so its namespace is not read.
+            NamespaceId::ROOT,
+            turso_core::AnalyzedExpression::Default(&base_type_column("", default.base_type())),
+            &expr,
+            mode,
+        )
+    }))
 }
 
 /// The constraints of a built-in information_schema domain.
