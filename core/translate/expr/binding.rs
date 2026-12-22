@@ -1658,18 +1658,19 @@ fn bind_typed_call(
             *schema_expr = ast::SchemaExprCall(Some(kind));
         }
     }
-    let (star, over, name, arg_count) = match &*expr {
+    let (star, over, within_group, name, arg_count) = match &*expr {
         Expr::FunctionCall {
             name,
             distinctness: _distinctness,
             args,
             order_by: _order_by,
-            within_group: _within_group,
+            within_group,
             filter_over,
             schema_expr: _schema_expr,
         } => (
             false,
             filter_over.over_clause.is_some(),
+            !within_group.is_empty(),
             name.as_str().to_string(),
             args.len(),
         ),
@@ -1680,6 +1681,7 @@ fn bind_typed_call(
         } => (
             true,
             filter_over.over_clause.is_some(),
+            false,
             name.as_str().to_string(),
             0,
         ),
@@ -1708,11 +1710,15 @@ fn bind_typed_call(
     }
     for term in order_by {
         bind_and_type(binding, term, &parts_scope, resolver, typing)?;
-        typing.finish_expr(
-            term,
-            crate::dialect::ExprClauseKind::SortOrGroup,
-            binding.tables.as_deref(),
-        )?;
+        // A WITHIN GROUP key is a function argument, so the typer picks the function from the key
+        // as written. Example: `mode() WITHIN GROUP (ORDER BY 'a')` fails with 42804.
+        if !within_group {
+            typing.finish_expr(
+                term,
+                crate::dialect::ExprClauseKind::SortOrGroup,
+                binding.tables.as_deref(),
+            )?;
+        }
     }
     if let Some(filter) = filter {
         bind_and_type(binding, filter, &parts_scope, resolver, typing)?;
@@ -2021,7 +2027,7 @@ fn bind_typed_aggregate(
 }
 
 /// Looks up the dialect aggregate of `call` and stores it for the planner. Fails with 0A000 when
-/// core cannot run the call, as for `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`.
+/// core cannot run the call, as for `string_agg(DISTINCT x, ',')`.
 fn resolve_agg_func(
     binding: &NameBinding<'_, '_, '_>,
     call: &Expr,
@@ -2036,6 +2042,7 @@ fn resolve_agg_func(
         function,
         distinct,
         args,
+        order_by,
         within_group,
         input_collation,
         ..
@@ -2043,14 +2050,35 @@ fn resolve_agg_func(
     else {
         unreachable!("the caller wrote the Aggregate node");
     };
+    // `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)` has the arguments `0.5, x`.
+    let sorted_arguments = order_by.iter().filter(|_| *within_group);
     let arguments: Vec<ast::ValueType> = args
         .iter()
+        .chain(sorted_arguments.map(|term| &*term.expr))
         .map(|arg| typing.value_type(arg, binding.tables.as_deref()))
         .collect();
     if *within_group {
-        return Err(LimboError::NotSupported(
-            "an ordered-set aggregate".to_string(),
-        ));
+        // FIXME(pg-ordered-set): PostgreSQL allows a direct argument that reads a grouping
+        // column or has a subquery, and rejects other columns with 42803. Core computes the
+        // direct arguments after the group's last row, where no row is loaded. Code to load the
+        // grouping columns there, and a GROUP BY check of direct arguments, would replace this.
+        for arg in args {
+            walk_expr(arg, &mut |node: &Expr| -> Result<WalkControl> {
+                match node {
+                    Expr::Column { .. }
+                    | Expr::RowId { .. }
+                    | Expr::SubqueryResult { .. }
+                    | Expr::Subquery(_)
+                    | Expr::Exists(_)
+                    | Expr::InSelect { .. } => Err(LimboError::NotSupported(
+                        "a direct argument of an ordered-set aggregate that reads a column or \
+                         has a subquery"
+                            .to_string(),
+                    )),
+                    _ => Ok(WalkControl::Continue),
+                }
+            })?;
+        }
     }
     // Core removes duplicates of one argument only, not in `string_agg(DISTINCT x, ',')`.
     if *distinct && arguments.len() != 1 {
@@ -2065,6 +2093,7 @@ fn resolve_agg_func(
             result: typed.value_type(typer.boolean_type()),
             input_collation: *input_collation,
         },
+        direct_count: if *within_group { args.len() } else { 0 },
         func: typer.agg_func(crate::dialect::AggregateRequest::Function(*function))?,
     };
     typing.add_aggregate(call, Arc::new(aggregate));
