@@ -309,6 +309,8 @@ impl AccessMethodSearch<'_, '_> {
         // The candidates are compared by their cost plus their IN filter
         // cost. A candidate keeps only its cost: the caller adds the work of
         // all the WHERE terms that it leaves as filters, the IN terms too.
+        // Most tables have no IN term, and then no candidate has a filter cost.
+        let has_in_terms = has_in_seek_constraint(rhs_constraints);
         let (scan_cost, mut best_cost) = if has_rowid_candidate {
             let scan_cost = estimate_cost_for_scan_or_seek(
                 None,
@@ -320,13 +322,17 @@ impl AccessMethodSearch<'_, '_> {
                 params,
                 None,
             );
-            let filter_cost = in_filter_cost(
-                &rhs_constraints.constraints,
-                &[],
-                lhs_mask,
-                input_cardinality * *table_rows.rows,
-                params,
-            );
+            let filter_cost = if has_in_terms {
+                in_filter_cost(
+                    &rhs_constraints.constraints,
+                    &[],
+                    lhs_mask,
+                    input_cardinality * *table_rows.rows,
+                    params,
+                )
+            } else {
+                Cost(0.0)
+            };
             (scan_cost, scan_cost + filter_cost)
         } else {
             (Cost(f64::MAX), Cost(f64::MAX))
@@ -365,7 +371,13 @@ impl AccessMethodSearch<'_, '_> {
             [None, Some(0)].map(move |cut| (candidate, cut))
         });
         let mut full_key_is_ordered = false;
+        let mut full_key_has_in_column = false;
         for (candidate, cut) in candidates {
+            // The full key of a candidate comes before its cut key. A full key
+            // without an IN column has no cut key, so it is not made again.
+            if cut.is_some() && !full_key_has_in_column {
+                continue;
+            }
             usable_constraint_refs.clear();
             fill_usable_constraints_for_lhs_mask(
                 &rhs_constraints.constraints,
@@ -374,6 +386,11 @@ impl AccessMethodSearch<'_, '_> {
                 rhs_table_idx,
                 &mut usable_constraint_refs,
             );
+            if cut.is_none() {
+                full_key_has_in_column = usable_constraint_refs
+                    .iter()
+                    .any(RangeConstraintRef::is_in_key);
+            }
             if let Some(nth_in_key) = cut {
                 // Without ANALYZE stats, the row count of the key before the
                 // IN column is a guess, and the costs cannot show which key
@@ -556,24 +573,29 @@ impl AccessMethodSearch<'_, '_> {
                     Some(&analyze_ctx),
                 ),
             };
-            let rows_read = match index_info {
-                Some(index_info) if !usable_constraint_refs.is_empty() => estimate_rows_per_seek(
-                    index_info,
-                    &rhs_constraints.constraints,
-                    &usable_constraint_refs,
-                    candidate_base_row_count,
-                    Some(&analyze_ctx),
-                ),
-                _ => *candidate_base_row_count,
-            };
-            let ranked_cost = cost
-                + in_filter_cost(
+            let ranked_cost = if has_in_terms {
+                let rows_read = match index_info {
+                    Some(index_info) if !usable_constraint_refs.is_empty() => {
+                        estimate_rows_per_seek(
+                            index_info,
+                            &rhs_constraints.constraints,
+                            &usable_constraint_refs,
+                            candidate_base_row_count,
+                            Some(&analyze_ctx),
+                        )
+                    }
+                    _ => *candidate_base_row_count,
+                };
+                cost + in_filter_cost(
                     &rhs_constraints.constraints,
                     &usable_constraint_refs,
                     lhs_mask,
                     input_cardinality * rows_read,
                     params,
-                );
+                )
+            } else {
+                cost
+            };
 
             // Only apply the order bonus when this candidate satisfies order but
             // the current best does not. When both satisfy order, switching saves
