@@ -238,6 +238,25 @@ pub(super) fn open_read_table(
     tcur
 }
 
+/// Ends the use of `cursor_id`, which a check of `fk_ref` opened on the child
+/// table or on the parent table of the key.
+///
+/// The check runs for each row that the statement writes, and it opens the
+/// cursor each time. OpenRead keeps a cursor that is open on the same b-tree,
+/// which costs much less than a new cursor, so the cursor stays open for the
+/// next row. But when the key references its own table, the statement writes
+/// the table that the cursor reads. Then each write would save the position of
+/// the open cursor, so the cursor is closed.
+pub(super) fn close_probe_cursor(
+    program: &mut ProgramBuilder,
+    fk_ref: &ResolvedFkRef,
+    cursor_id: usize,
+) {
+    if fk_ref.is_self_referencing() {
+        program.emit_insn(Insn::Close { cursor_id });
+    }
+}
+
 /// Copy `len` registers starting at `src_start` to a fresh block and apply index affinities.
 /// Returns the destination start register.
 #[inline]
@@ -303,9 +322,7 @@ where
     program.preassign_label_to_next_insn(lbl_found);
     on_found(program)?;
 
-    // Join & close once
     program.preassign_label_to_next_insn(lbl_join);
-    program.emit_insn(Insn::Close { cursor_id: icur });
     Ok(())
 }
 
@@ -371,7 +388,6 @@ where
     });
 
     program.preassign_label_to_next_insn(done);
-    program.emit_insn(Insn::Close { cursor_id: icur });
     Ok(())
 }
 
@@ -507,7 +523,7 @@ where
     });
 
     program.preassign_label_to_next_insn(done);
-    program.emit_insn(Insn::Close { cursor_id: ccur });
+    close_probe_cursor(program, fk_ref, ccur);
     Ok(())
 }
 
@@ -1527,11 +1543,11 @@ pub(super) fn emit_fk_child_new_key_check(
             rowid_reg: tmp,
             target_pc: violation,
         });
-        program.emit_insn(Insn::Close { cursor_id: pcur });
+        close_probe_cursor(program, fk_ref, pcur);
         program.emit_insn(Insn::Goto { target_pc: fk_ok });
 
         program.preassign_label_to_next_insn(violation);
-        program.emit_insn(Insn::Close { cursor_id: pcur });
+        close_probe_cursor(program, fk_ref, pcur);
         emit_missing_parent(program)?;
     } else {
         let idx = fk_ref
@@ -1575,6 +1591,7 @@ pub(super) fn emit_fk_child_new_key_check(
             |_| Ok(()),
             &emit_missing_parent,
         )?;
+        close_probe_cursor(program, fk_ref, icur);
         program.emit_insn(Insn::Goto { target_pc: fk_ok });
     }
 
@@ -2619,6 +2636,7 @@ where
         let icur = open_read_index(program, &idx, database_id);
         let probe = copy_with_affinity(program, parent_key_start, ncols, &idx, &fk_ref.child_table);
         index_scan_match_any(program, icur, probe, ncols, skip_child_rowid, on_match)?;
+        close_probe_cursor(program, fk_ref, icur);
     } else {
         table_scan_match_any(
             program,
