@@ -101,16 +101,38 @@ impl Connection {
     pub(crate) async fn maybe_handle_dangling_tx(&self) -> Result<()> {
         match self.dangling_tx.load(Ordering::SeqCst) {
             DropBehavior::Rollback => {
-                let mut stmt = self.prepare("ROLLBACK").await?;
-                stmt.execute(()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
+                if self.is_autocommit()? {
+                    self.dangling_tx
+                        .store(DropBehavior::Ignore, Ordering::SeqCst);
+                    return Ok(());
+                }
+                let res = async {
+                    let mut stmt = self.prepare("ROLLBACK").await?;
+                    stmt.execute(()).await
+                }
+                .await;
+                if res.is_ok() || self.is_autocommit().unwrap_or(false) {
+                    self.dangling_tx
+                        .store(DropBehavior::Ignore, Ordering::SeqCst);
+                }
+                res?;
             }
             DropBehavior::Commit => {
-                let mut stmt = self.prepare("COMMIT").await?;
-                stmt.execute(()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
+                if self.is_autocommit()? {
+                    self.dangling_tx
+                        .store(DropBehavior::Ignore, Ordering::SeqCst);
+                    return Ok(());
+                }
+                let res = async {
+                    let mut stmt = self.prepare("COMMIT").await?;
+                    stmt.execute(()).await
+                }
+                .await;
+                if res.is_ok() || self.is_autocommit().unwrap_or(false) {
+                    self.dangling_tx
+                        .store(DropBehavior::Ignore, Ordering::SeqCst);
+                }
+                res?;
             }
             DropBehavior::Ignore => {}
             DropBehavior::Panic => {
@@ -411,14 +433,30 @@ impl Connection {
     async fn maybe_handle_dangling_tx_without_operation_guard(&self) -> Result<()> {
         match self.dangling_tx.load(Ordering::SeqCst) {
             DropBehavior::Rollback => {
-                self.execute_without_operation_guard("ROLLBACK", ()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
+                if self.is_autocommit()? {
+                    self.dangling_tx
+                        .store(DropBehavior::Ignore, Ordering::SeqCst);
+                    return Ok(());
+                }
+                let res = self.execute_without_operation_guard("ROLLBACK", ()).await;
+                if res.is_ok() || self.is_autocommit().unwrap_or(false) {
+                    self.dangling_tx
+                        .store(DropBehavior::Ignore, Ordering::SeqCst);
+                }
+                res?;
             }
             DropBehavior::Commit => {
-                self.execute_without_operation_guard("COMMIT", ()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
+                if self.is_autocommit()? {
+                    self.dangling_tx
+                        .store(DropBehavior::Ignore, Ordering::SeqCst);
+                    return Ok(());
+                }
+                let res = self.execute_without_operation_guard("COMMIT", ()).await;
+                if res.is_ok() || self.is_autocommit().unwrap_or(false) {
+                    self.dangling_tx
+                        .store(DropBehavior::Ignore, Ordering::SeqCst);
+                }
+                res?;
             }
             DropBehavior::Ignore => {}
             DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),

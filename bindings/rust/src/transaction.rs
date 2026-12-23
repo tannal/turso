@@ -228,7 +228,10 @@ impl Deref for Transaction<'_> {
 impl Drop for Transaction<'_> {
     #[inline]
     fn drop(&mut self) {
-        if self.in_progress {
+        // Only record a dangling transaction if the engine still has an active
+        // transaction; e.g. an MVCC write-write conflict or explicit ROLLBACK
+        // may have already returned the connection to autocommit mode.
+        if self.in_progress && !self.conn.is_autocommit().unwrap_or(false) {
             self.conn
                 .dangling_tx
                 .store(self.drop_behavior(), Ordering::SeqCst);
@@ -558,6 +561,108 @@ mod test {
                 .query_row(())
                 .await?;
             assert_eq!(6, result.get::<i32>(0)?);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_mvcc_conflict_does_not_poison_connection() -> Result<()> {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Builder::new_local(tmp.path().to_str().unwrap())
+            .build()
+            .await?;
+        let setup = db.connect()?;
+        setup.pragma_update("journal_mode", "'mvcc'").await?;
+        setup
+            .execute(
+                "CREATE TABLE counters (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)",
+                (),
+            )
+            .await?;
+        setup
+            .execute("INSERT INTO counters (id, val) VALUES (1, 0)", ())
+            .await?;
+
+        let mut conn1 = db.connect()?;
+        let mut conn2 = db.connect()?;
+
+        // Open two concurrent transactions and capture tx2's snapshot before tx1 commits.
+        let tx1 = conn1
+            .transaction_with_behavior(TransactionBehavior::Concurrent)
+            .await?;
+        let tx2 = conn2
+            .transaction_with_behavior(TransactionBehavior::Concurrent)
+            .await?;
+
+        {
+            let mut rows = tx2
+                .query("SELECT val FROM counters WHERE id = 1", ())
+                .await?;
+            let val: i64 = rows.next().await?.unwrap().get(0)?;
+            assert_eq!(val, 0);
+            while rows.next().await?.is_some() {}
+        }
+
+        tx1.execute("UPDATE counters SET val = 1 WHERE id = 1", ())
+            .await?;
+        tx1.commit().await?;
+
+        // tx2 conflicts with tx1's committed write and is dropped with default
+        // DropBehavior::Rollback.
+        let conflict_res: Result<()> = async {
+            tx2.execute("UPDATE counters SET val = 2 WHERE id = 1", ())
+                .await?;
+            tx2.commit().await
+        }
+        .await;
+        assert!(
+            conflict_res.is_err(),
+            "expected MVCC write-write conflict error"
+        );
+
+        // conn2 must NOT be permanently poisoned by a stale dangling_tx flag
+        // ("cannot rollback - no transaction is active").
+        let tx2_retry = conn2
+            .transaction_with_behavior(TransactionBehavior::Concurrent)
+            .await?;
+        tx2_retry
+            .execute("UPDATE counters SET val = 2 WHERE id = 1", ())
+            .await?;
+        tx2_retry.commit().await?;
+
+        let val: i64 = conn2
+            .prepare("SELECT val FROM counters WHERE id = 1")
+            .await?
+            .query_row(())
+            .await?
+            .get(0)?;
+        assert_eq!(val, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dropped_tx_after_explicit_rollback_does_not_poison_connection() -> Result<()> {
+        let mut conn = checked_memory_handle().await?;
+        {
+            let tx = conn.transaction().await?;
+            tx.execute("INSERT INTO foo VALUES (?)", &[1]).await?;
+            // End the transaction via SQL directly, then drop `tx` with default
+            // DropBehavior::Rollback while the connection is already back in autocommit.
+            tx.execute("ROLLBACK", ()).await?;
+        }
+
+        // Subsequent query and execute_batch on the same connection must succeed.
+        {
+            let mut rows = conn.query("SELECT COUNT(*) FROM foo", ()).await?;
+            let count: i64 = rows.next().await?.unwrap().get(0)?;
+            assert_eq!(count, 0);
+        }
+
+        conn.execute_batch("INSERT INTO foo VALUES (42);").await?;
+        {
+            let mut rows = conn.query("SELECT SUM(x) FROM foo", ()).await?;
+            let sum: i64 = rows.next().await?.unwrap().get(0)?;
+            assert_eq!(sum, 42);
         }
         Ok(())
     }
