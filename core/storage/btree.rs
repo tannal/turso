@@ -3318,6 +3318,13 @@ impl BTreeCursor {
                                     continue;
                                 }
                             }
+                            // The rowid is a part of the key: an entry with another rowid
+                            // is not the entry to overwrite.
+                            BTreeCell::IndexLeafCell(ref leaf)
+                                if self.has_rowid()
+                                    && leaf.first_overflow_page.is_none()
+                                    && index_rowid(leaf.payload)
+                                        != index_rowid(record.get_payload()) => {}
                             BTreeCell::IndexLeafCell(..) | BTreeCell::IndexInteriorCell(..) => {
                                 return_if_io!(self.record());
                                 let cmp = compare_immutable_iter(
