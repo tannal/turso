@@ -7010,6 +7010,11 @@ impl CursorTrait for BTreeCursor {
                         return Ok(IOResult::Done(()));
                     }
 
+                    if self.delete_from_leaf_without_balance()? {
+                        self.stack.retreat();
+                        self.state = CursorState::None;
+                        return Ok(IOResult::Done(()));
+                    }
                     self.state = CursorState::Delete(DeleteState::DeterminePostBalancingSeekKey);
                 }
 
@@ -7883,6 +7888,32 @@ impl CursorTrait for BTreeCursor {
 }
 
 impl BTreeCursor {
+    /// Deletes the cell under the cursor if this is possible in one step: the cell is in a leaf
+    /// page and has no overflow pages, and the page needs no balance after the delete. Otherwise,
+    /// it changes nothing and returns false.
+    fn delete_from_leaf_without_balance(&self) -> Result<bool> {
+        let contents = self.stack.top_ref().get_contents();
+        let cell_idx = self.stack.current_cell_index() as usize;
+        let cell_count = contents.cell_count();
+        if !contents.is_leaf() || !contents.overflow_cells.is_empty() || cell_idx >= cell_count {
+            return Ok(false);
+        }
+        let usable_space = self.usable_space();
+        let (cell_start, cell_len, first_overflow_page) =
+            contents.cell_get_raw_region_and_overflow(cell_idx, usable_space)?;
+        if first_overflow_page.is_some() {
+            return Ok(false);
+        }
+        // A leaf that is the root has no siblings, so it can become empty.
+        let needs_balancing = self.stack.has_parent()
+            && (cell_count == 1 || leaf_delete_needs_balancing(contents, cell_len, usable_space)?);
+        if needs_balancing {
+            return Ok(false);
+        }
+        drop_cell_in_region(contents, cell_idx, (cell_start, cell_len), usable_space)?;
+        Ok(true)
+    }
+
     /// Index btree: yields IO for overflow chains. Allocates to the actual
     /// payload size so wide-key indexes don't keep a page-sized buffer per
     /// saved cursor.
@@ -10723,6 +10754,14 @@ fn delete_may_need_balancing(
         return Ok(true);
     }
     let (_, cell_len) = page.cell_get_raw_region(cell_idx, usable_space)?;
+    leaf_delete_needs_balancing(page, cell_len, usable_space)
+}
+
+fn leaf_delete_needs_balancing(
+    page: &PageContent,
+    cell_len: usize,
+    usable_space: usize,
+) -> Result<bool> {
     let free_space_after_delete = compute_free_space(page, usable_space)? + cell_len + 2;
     Ok(free_space_after_delete * 3 > usable_space * 2)
 }
@@ -10745,7 +10784,17 @@ fn delete_may_need_balancing(
     ],
 )]
 fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Result<()> {
-    let (cell_start, cell_len) = page.cell_get_raw_region(cell_idx, usable_space)?;
+    let cell_region = page.cell_get_raw_region(cell_idx, usable_space)?;
+    drop_cell_in_region(page, cell_idx, cell_region, usable_space)
+}
+
+/// [drop_cell] for a caller that has the region of the cell already.
+fn drop_cell_in_region(
+    page: &mut PageContent,
+    cell_idx: usize,
+    (cell_start, cell_len): (usize, usize),
+    usable_space: usize,
+) -> Result<()> {
     free_cell_range(page, cell_start, cell_len, usable_space)?;
     if page.cell_count() > 1 {
         shift_pointers_left(page, cell_idx);
